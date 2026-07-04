@@ -16,10 +16,10 @@
   "keywords": [
     "mcp",
     "jtrader",
-    "jtrader.ai",
+    "JTrader.ai",
     "model-context-protocol"
   ],
-  "author": "jtrader.ai",
+  "author": "JTrader.ai",
   "license": "MIT",
   "repository": {
     "type": "git",

@@ -1,6 +1,6 @@
 # jtrader-mcp
 
-The jtrader [Model Context Protocol](https://modelcontextprotocol.com/) server allows AI agents to interact with [JTrader.ai](https://jtrader.ai). This protocol supports various tools to fetch research reports and autonomously execute x402 USDC micropayments to purchase market reports.
+The JTrader.ai [Model Context Protocol](https://modelcontextprotocol.com/) server allows AI agents to interact with [JTrader.ai](https://jtrader.ai). This protocol supports various tools to fetch research reports and autonomously execute x402 USDC micropayments to purchase market reports.
 
 ## Features
 
@@ -12,7 +12,7 @@ The jtrader [Model Context Protocol](https://modelcontextprotocol.com/) server a
 
 - Node.js (v22 or newer)
 - A Base Mainnet wallet with USDC.
-- An API Key from jtrader.ai OR an Agent Wallet Private Key for SIWX login.
+- An API Key from JTrader.ai OR an Agent Wallet Private Key for SIWX login.
 
 ## Local
 
@@ -30,8 +30,8 @@ This server requires environment variables to function correctly. You can config
 Depending on your goals, you can provide different combinations of the following keys:
 
 - `JTRADER_WALLET_PRIVATE_KEY`: The 32-byte private key of an Ethereum wallet. **This is required if you want your agent to make purchases.** The wallet must be funded with USDC on the Base network to authorize x402 micropayments.
-  > **⚠️ CRITICAL SECURITY WARNING:** jtrader.ai will **NEVER** ask for, process, transmit, or store your private key. The key never leaves your local machine. It is used exclusively by the MCP server running on your computer to cryptographically sign x402 payment payloads. **Never share your private key.**
-- `JTRADER_API_KEY`: Your persistent API key generated from the jtrader.ai dashboard. This allows the agent to act on behalf of your human account to view reports you have already purchased.
+  > **⚠️ CRITICAL SECURITY WARNING:** JTrader.ai will **NEVER** ask for, process, transmit, or store your private key. The key never leaves your local machine. It is used exclusively by the MCP server running on your computer to cryptographically sign x402 payment payloads. **Never share your private key.**
+- `JTRADER_API_KEY`: Your persistent API key generated from the JTrader.ai dashboard. This allows the agent to act on behalf of your human account to view reports you have already purchased.
 - `JTRADER_REQUIRE_APPROVAL`: Set to `false` to disable the manual purchase confirmation loop. (Defaults to `true` for safety).
 - `JTRADER_MAX_SPEND_LIMIT`: The maximum amount of USDC the agent is allowed to spend on a single report purchase. Set to `-1` or `0` to disable. (Defaults to `5.0`).
 - `JTRADER_MAX_SESSION_SPEND`: The maximum cumulative amount of USDC the agent is allowed to spend during its entire session lifetime. (Defaults to `20.0`).
@@ -99,6 +99,22 @@ To use this server with Google Antigravity, add the configuration to your global
 - `get_report_metadata(report_id: string)`: Inspect a locked report's metadata (including its objective and catalysts) without paying.
 - `get_report(report_id: string)`: Purchase and fetch the full contents of a specific report. If the report requires payment, the server will automatically authorize the x402 payment using the agent's wallet.
 - `bind_account(binding_token: string)`: Bind the autonomous agent's wallet to a human user account using a one-time binding token.
+
+## Binding an Agent Wallet to Your Account
+
+To allow your autonomous agent to access reports you have purchased or to make purchases that show up on your human account, you can bind the agent's wallet to your JTrader.ai account.
+
+### What You Need
+
+- **Wallet Private Key**: The `JTRADER_WALLET_PRIVATE_KEY` must be configured in your MCP environment. 
+- **Binding Token**: A one-time binding token generated from your JTrader.ai dashboard.
+- *(Note: A `JTRADER_API_KEY` is **not** required for binding, as the agent authenticates directly using its wallet via Sign-In with X).*
+
+### Sample Prompt
+
+To bind the account, simply provide the token to your agent in a prompt like this:
+
+> "Please bind your wallet to my jtrader account using the binding token: `<your_binding_token_here>`."
 
 ## Debugging the Server
 
