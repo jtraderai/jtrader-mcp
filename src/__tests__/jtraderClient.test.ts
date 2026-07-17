@@ -180,6 +180,36 @@ describe('JTraderClient', () => {
 
       await expect(client.getReport('report1')).rejects.toThrow('JTRADER_WALLET_PRIVATE_KEY is required to authorize x402 payments.');
     });
+
+    it('should include robinhood_only=true in the request URL when robinhoodOnly is true', async () => {
+      const client = new JTraderClient({ apiKey: 'jtr_live_123' });
+      const reportData = { id: 'report-rh', content: 'Robinhood content' };
+      const mockBaseAxiosGet = vi.fn().mockResolvedValue({ data: reportData });
+      // @ts-ignore
+      client.baseAxios = { get: mockBaseAxiosGet };
+
+      await client.getReport('report-rh', undefined, true);
+
+      expect(mockBaseAxiosGet).toHaveBeenCalledWith(
+        expect.stringContaining('robinhood_only=true'),
+        expect.any(Object)
+      );
+    });
+
+    it('should NOT include robinhood_only in the request URL when robinhoodOnly is false or undefined', async () => {
+      const client = new JTraderClient({ apiKey: 'jtr_live_123' });
+      const reportData = { id: 'report-rh', content: 'Regular content' };
+      const mockBaseAxiosGet = vi.fn().mockResolvedValue({ data: reportData });
+      // @ts-ignore
+      client.baseAxios = { get: mockBaseAxiosGet };
+
+      await client.getReport('report-rh');
+
+      expect(mockBaseAxiosGet).toHaveBeenCalledWith(
+        '/agents/research/reports/report-rh',
+        expect.any(Object)
+      );
+    });
   });
 
   describe('Authentication', () => {

@@ -224,15 +224,22 @@ export class JTraderClient {
     return res.data;
   }
 
-  async getReport(reportId: string, confirmPurchase?: boolean) {
+  async getReport(reportId: string, confirmPurchase?: boolean, robinhoodOnly?: boolean) {
     const usePaymentAxios = (confirmPurchase || !this.config.requireApproval) && this.paymentAxios;
     const client = usePaymentAxios ? this.paymentAxios! : this.baseAxios;
 
     // Reset last payment amount before the call
     this.lastPaymentAmount = null;
 
+    const params = new URLSearchParams();
+    if (robinhoodOnly) params.append('robinhood_only', 'true');
+    const queryString = params.toString();
+    const reportUrl = queryString
+      ? `/agents/research/reports/${reportId}?${queryString}`
+      : `/agents/research/reports/${reportId}`;
+
     try {
-      const res = await client.get(`/agents/research/reports/${reportId}`, {
+      const res = await client.get(reportUrl, {
         headers: {
           Authorization: this.getAuthHeader(),
         },

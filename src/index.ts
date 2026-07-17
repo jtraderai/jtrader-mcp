@@ -88,6 +88,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               type: 'string',
               description: 'The unique ID of the report to fetch or purchase.',
             },
+            robinhood_only: {
+              type: 'boolean',
+              description: 'When true, the report content is filtered to only include tickers and trade recommendations that are supported on the Robinhood platform (e.g. US-listed equities and ETFs). Options plays, crypto assets, and other instrument types unavailable on Robinhood are excluded. Set this to true when the user has indicated they trade on Robinhood or only wants actionable picks they can execute on Robinhood.',
+            },
             ...(REQUIRE_APPROVAL ? {
               confirm_purchase: {
                 type: 'boolean',
@@ -150,11 +154,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
 
       case 'get_report': {
-        const { report_id, confirm_purchase } = request.params.arguments as { report_id: string; confirm_purchase?: boolean };
+        const { report_id, confirm_purchase, robinhood_only } = request.params.arguments as { report_id: string; confirm_purchase?: boolean; robinhood_only?: boolean };
         if (!report_id) {
           throw new Error('report_id is required');
         }
-        const result = await client.getReport(report_id, confirm_purchase);
+        const result = await client.getReport(report_id, confirm_purchase, robinhood_only);
         const content: any[] = [];
         
         if (result.purchaseDetails) {
