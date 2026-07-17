@@ -10,16 +10,19 @@ The JTrader.ai [Model Context Protocol](https://modelcontextprotocol.com/) serve
 
 ## Prerequisites
 
-- Node.js (v22 or newer)
+- [Bun](https://bun.sh) (recommended) **or** Node.js (v22 or newer)
 - A Base Mainnet wallet with USDC.
 - An API Key from JTrader.ai OR an Agent Wallet Private Key for SIWX login.
 
 ## Local
 
-To run the jtrader MCP server locally using `npx`, use the following command:
+To run the jtrader MCP server locally, use the following command:
 
 ```bash
-# Basic usage
+# Basic usage (recommended — requires Bun)
+bun x @jtrader.ai/mcp
+
+# Alternative — works with npm/Node.js and does not require Bun
 npx -y @jtrader.ai/mcp
 ```
 
@@ -44,9 +47,9 @@ Add the following to your `claude_desktop_config.json`. See [here](https://model
 {
   "mcpServers": {
     "jtrader": {
-      "command": "npx",
+      "command": "bun",
       "args": [
-        "-y",
+        "x",
         "@jtrader.ai/mcp"
       ],
       "env": {
@@ -58,6 +61,8 @@ Add the following to your `claude_desktop_config.json`. See [here](https://model
 }
 ```
 
+> **Don't have Bun?** Replace `"command": "bun"` with `"command": "npx"` and `"args": ["x", ...]` with `"args": ["-y", ...]` — both work identically.
+
 ## Usage with Cursor
 
 Cursor supports standard MCP configuration. You can configure it directly through the UI. For the most up-to-date instructions, please see the [Cursor MCP Documentation](https://cursor.com/docs/mcp#installing-mcp-servers).
@@ -67,7 +72,7 @@ Cursor supports standard MCP configuration. You can configure it directly throug
 3. Click **+ Add New MCP Server**
 4. Set the Name to `jtrader`
 5. Set the Type to `command`
-6. Set the Command to `npx -y @jtrader.ai/mcp`
+6. Set the Command to `bun x @jtrader.ai/mcp` (or `npx -y @jtrader.ai/mcp` if you don't have Bun installed)
 
 *Note: Environment variables for Cursor MCP servers are inherited from the environment Cursor was launched in. You can also specify them in a `.env` file depending on your setup.*
 
@@ -79,9 +84,9 @@ To use this server with Google Antigravity, add the configuration to your global
 {
   "mcpServers": {
     "jtrader": {
-      "command": "npx",
+      "command": "bun",
       "args": [
-        "-y",
+        "x",
         "@jtrader.ai/mcp"
       ],
       "env": {
@@ -92,6 +97,8 @@ To use this server with Google Antigravity, add the configuration to your global
   }
 }
 ```
+
+> **Don't have Bun?** Replace `"command": "bun"` with `"command": "npx"` and `"args": ["x", ...]` with `"args": ["-y", ...]` — both work identically.
 
 ## Available Tools
 
@@ -123,14 +130,14 @@ To debug your server, you can use the [MCP Inspector](https://modelcontextprotoc
 First, build the server:
 
 ```bash
-npm run build
+bun run build
 ```
 
 Then run the following command in your terminal:
 
 ```bash
 # Start MCP Inspector and server
-npx @modelcontextprotocol/inspector node dist/index.js
+bun x @modelcontextprotocol/inspector node dist/index.js
 ```
 
 ### Instructions
