@@ -1,6 +1,6 @@
 {
   "name": "@jtrader.ai/mcp",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "JTrader.ai Model Context Protocol (MCP) integration",
   "main": "dist/index.js",
   "bin": {
