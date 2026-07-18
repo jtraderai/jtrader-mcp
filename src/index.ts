@@ -1,5 +1,24 @@
 #!/usr/bin/env node
 
+if (process.argv.includes('--help')) {
+  console.log(`
+JTrader.ai MCP Server
+
+Usage: jtrader-mcp [options]
+
+Options:
+  --help      Show this help message
+
+Environment Variables:
+  JTRADER_API_KEY              Your JTrader.ai API Key (required for main paths)
+  JTRADER_WALLET_PRIVATE_KEY   Your wallet private key
+  JTRADER_REQUIRE_APPROVAL     Require approval for spending (default: true)
+  JTRADER_MAX_SPEND_LIMIT      Max spend limit per transaction (default: 5.0)
+  JTRADER_MAX_SESSION_SPEND    Max spend limit per session (default: 20.0)
+`);
+  process.exit(0);
+}
+
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {

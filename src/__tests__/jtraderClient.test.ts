@@ -1,4 +1,10 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, mock, beforeEach, spyOn } from 'bun:test';
+const vi = {
+  fn: mock,
+  mock: mock.module,
+  clearAllMocks: () => mock.restore(),
+  spyOn: spyOn
+};
 import { JTraderClient } from '../jtraderClient.js';
 import axios from 'axios';
 
@@ -34,6 +40,8 @@ describe('JTraderClient', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockRegisterPolicy.mockClear();
+    mockOnAfterPaymentCreation.mockClear();
   });
 
   describe('Policies', () => {
