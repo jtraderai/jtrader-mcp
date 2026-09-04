@@ -261,4 +261,128 @@ describe('JTraderClient', () => {
       await expect(client.initialize()).rejects.toThrow('JTraderClient requires either JTRADER_API_KEY or JTRADER_WALLET_PRIVATE_KEY');
     });
   });
+
+  describe('Bearish Fade & Put Watchlist Intelligence', () => {
+    const mockReportWithBearish = {
+      id: 'report-bear-123',
+      created_at: '2026-09-03T12:00:00Z',
+      report_type: 'moonshot',
+      structured_data: {
+        accepted_tickers: [
+          { ticker: 'BULL1', confidence_score: 95 }
+        ],
+        rejected_tickers: [
+          {
+            ticker: 'WETO',
+            bearish_setup: {
+              is_bearish_candidate: true,
+              classification: 'PUMP_AND_DUMP',
+              bearish_thesis: 'Toxic convertible note dilution with zero revenue runway.',
+              primary_failure_mechanism: 'TOXIC_DILUTION_REVERSE_SPLIT',
+              target_price: 0.15,
+              invalidation_price: 0.85,
+              recommended_action: 'SHORT_OR_AVOID'
+            },
+            programmatic_price_data: { currentPrice: 0.45 },
+            programmatic_survivability: { cash: 50000, debt: 1200000, runway_months: 1.2 }
+          },
+          {
+            ticker: 'GPRO',
+            bearish_setup: {
+              is_bearish_candidate: true,
+              classification: 'OPTIONABLE_PUT',
+              bearish_thesis: 'Extreme blow-off top 65% above historical floor with severe RSI exhaustion.',
+              primary_failure_mechanism: 'EXTREME_RSI_BLOWOUT_ABOVE_CASH_FLOOR',
+              target_price: 1.10,
+              invalidation_price: 1.70,
+              recommended_action: 'BUY_PUT',
+              options_put_setup: {
+                suggested_strike: 1.50,
+                suggested_expiration: '2026-09-18',
+                put_rationale: 'Near the money put with strong negative delta.',
+                bid_price: 0.20,
+                ask_price: 0.25,
+                mark_price: 0.23,
+                delta: -0.46
+              }
+            },
+            programmatic_price_data: { currentPrice: 1.47, has_options: true }
+          },
+          {
+            ticker: 'NEUTRAL1',
+            rejection_reason: 'Screened out due to insufficient catalyst volume.',
+            bearish_setup: {
+              is_bearish_candidate: false
+            }
+          }
+        ]
+      }
+    };
+
+    it('should extract bearish setups and distinguish between OPTIONABLE_PUT and EQUITY_FADE', () => {
+      const client = new JTraderClient({ apiKey: 'jtr_live_123' });
+      const setups = client.extractBearishWatchlist(mockReportWithBearish);
+
+      expect(setups).toHaveLength(2);
+
+      const weto = setups.find(s => s.ticker === 'WETO')!;
+      expect(weto).toBeDefined();
+      expect(weto.opportunity_type).toBe('EQUITY_FADE');
+      expect(weto.has_options).toBe(false);
+      expect(weto.market_context_notice).toContain('Unoptionable Asset');
+      expect(weto.target_price).toBe(0.15);
+      expect(weto.invalidation_price).toBe(0.85);
+      expect(weto.fundamental_context.cash_equivalents).toBe(50000);
+
+      const gpro = setups.find(s => s.ticker === 'GPRO')!;
+      expect(gpro).toBeDefined();
+      expect(gpro.opportunity_type).toBe('OPTIONABLE_PUT');
+      expect(gpro.has_options).toBe(true);
+      expect(gpro.market_context_notice).toContain('Optionable Asset');
+      expect(gpro.potential_options_setup?.suggested_strike).toBe(1.50);
+      expect(gpro.potential_options_setup?.delta).toBe(-0.46);
+    });
+
+    it('should filter to optionable_only when flag is true', () => {
+      const client = new JTraderClient({ apiKey: 'jtr_live_123' });
+      const setups = client.extractBearishWatchlist(mockReportWithBearish, true);
+
+      expect(setups).toHaveLength(1);
+      expect(setups[0].ticker).toBe('GPRO');
+      expect(setups[0].opportunity_type).toBe('OPTIONABLE_PUT');
+    });
+
+    it('should enrich getReport with top-level bearish_watchlist', async () => {
+      const client = new JTraderClient({ apiKey: 'jtr_live_123' });
+      const mockBaseAxiosGet = vi.fn().mockResolvedValue({ data: { ...mockReportWithBearish } });
+      // @ts-ignore
+      client.baseAxios = { get: mockBaseAxiosGet };
+
+      const res = await client.getReport('report-bear-123');
+      expect(res.report.bearish_watchlist).toHaveLength(2);
+      expect(res.report.bearish_watchlist[0].ticker).toBe('WETO');
+      expect(res.report.bearish_watchlist[1].ticker).toBe('GPRO');
+    });
+
+    it('should exclude bearish_watchlist when excludeBearish is true', async () => {
+      const client = new JTraderClient({ apiKey: 'jtr_live_123' });
+      const mockBaseAxiosGet = vi.fn().mockResolvedValue({ data: { ...mockReportWithBearish } });
+      // @ts-ignore
+      client.baseAxios = { get: mockBaseAxiosGet };
+
+      const res = await client.getReport('report-bear-123', false, false, true);
+      expect(res.report.bearish_watchlist).toBeUndefined();
+    });
+
+    it('should return setups directly via getBearishWatchlist', async () => {
+      const client = new JTraderClient({ apiKey: 'jtr_live_123' });
+      const mockBaseAxiosGet = vi.fn().mockResolvedValue({ data: { ...mockReportWithBearish } });
+      // @ts-ignore
+      client.baseAxios = { get: mockBaseAxiosGet };
+
+      const res = await client.getBearishWatchlist('report-bear-123', false, true);
+      expect(res.setups).toHaveLength(1);
+      expect(res.setups[0].ticker).toBe('GPRO');
+    });
+  });
 });

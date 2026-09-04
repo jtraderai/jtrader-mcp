@@ -66,7 +66,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
     tools: [
       {
         name: 'list_reports',
-        description: 'Retrieve a list of research reports currently accessible to the agent. Some reports may be locked until purchased. You can optionally filter to only see reports you own, and limit the number of reports returned. Reports you own will include a purchased_at timestamp.',
+        description: 'Retrieve a list of research reports currently accessible to the agent. Some reports may be locked until purchased. Returns summary metadata including accepted_tickers_count, bearish_candidates_count, preview_catalysts, preview_bearish_tickers, and discovery_objective. You can optionally filter to only see reports you own, and limit the number of reports returned. Reports you own will include a purchased_at timestamp.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -84,7 +84,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: 'get_report_metadata',
-        description: 'Fetch ONLY the metadata for a specific research report by ID without triggering a payment. Useful for inspecting a reports discovery_objective and catalysts before deciding to purchase it.',
+        description: 'Fetch ONLY the metadata for a specific research report by ID without triggering a payment. Useful for inspecting a report\'s discovery_objective, accepted_tickers_count, preview_catalysts, and preview_bearish_tickers before deciding to purchase it.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -99,7 +99,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
 
       {
         name: 'get_report',
-        description: 'Fetch the full contents of a specific research report by ID. If the report requires payment and you have a configured wallet, this tool will automatically execute an x402 USDC micropayment to purchase it. WARNING: This tool executes a non-refundable financial transaction. You MUST evaluate the report using get_report_metadata to confirm relevance and price before calling this tool.',
+        description: 'Fetch the full contents of a specific research report by ID. If the report requires payment and you have a configured wallet, this tool will automatically execute an x402 USDC micropayment to purchase it. Returns both accepted_tickers (bullish opportunities) and a top-level bearish_watchlist (objective downside intelligence and options setups) by default. WARNING: This tool executes a non-refundable financial transaction. You MUST evaluate the report using get_report_metadata to confirm relevance and price before calling this tool.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -110,6 +110,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             robinhood_only: {
               type: 'boolean',
               description: 'When true, the report content is filtered to only include tickers and trade recommendations that are supported on the Robinhood platform (e.g. US-listed equities and ETFs). Options plays, crypto assets, and other instrument types unavailable on Robinhood are excluded. Set this to true when the user has indicated they trade on Robinhood or only wants actionable picks they can execute on Robinhood.',
+            },
+            exclude_bearish: {
+              type: 'boolean',
+              description: 'When true, excludes the Bearish Fade & Put Watchlist from the returned report payload. Defaults to false (the bearish watchlist is included by default).',
             },
             ...(REQUIRE_APPROVAL ? {
               confirm_purchase: {
@@ -173,11 +177,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
 
       case 'get_report': {
-        const { report_id, confirm_purchase, robinhood_only } = request.params.arguments as { report_id: string; confirm_purchase?: boolean; robinhood_only?: boolean };
+        const { report_id, confirm_purchase, robinhood_only, exclude_bearish } = request.params.arguments as { report_id: string; confirm_purchase?: boolean; robinhood_only?: boolean; exclude_bearish?: boolean };
         if (!report_id) {
           throw new Error('report_id is required');
         }
-        const result = await client.getReport(report_id, confirm_purchase, robinhood_only);
+        const result = await client.getReport(report_id, confirm_purchase, robinhood_only, exclude_bearish);
         const content: any[] = [];
         
         if (result.purchaseDetails) {

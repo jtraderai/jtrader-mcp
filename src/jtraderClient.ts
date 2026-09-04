@@ -17,6 +17,36 @@ export interface JTraderClientConfig {
   network?: string;
 }
 
+export interface PotentialOptionSetup {
+  suggested_strike?: number;
+  suggested_expiration?: string;
+  rationale?: string;
+  bid_price?: number;
+  ask_price?: number;
+  mark_price?: number;
+  delta?: number;
+}
+
+export interface BearishWatchlistSetup {
+  ticker: string;
+  classification: string;
+  opportunity_type: 'OPTIONABLE_PUT' | 'EQUITY_FADE';
+  bearish_thesis: string;
+  primary_failure_mechanism: string;
+  target_price?: number;
+  invalidation_price?: number;
+  has_options: boolean;
+  potential_options_setup?: PotentialOptionSetup;
+  fundamental_context: {
+    current_price?: number;
+    market_cap?: number;
+    cash_equivalents?: number;
+    total_debt?: number;
+    runway_months?: number;
+  };
+  market_context_notice: string;
+}
+
 export class JTraderClient {
   private baseAxios: AxiosInstance;
   private paymentAxios?: AxiosInstance;
@@ -224,7 +254,7 @@ export class JTraderClient {
     return res.data;
   }
 
-  async getReport(reportId: string, confirmPurchase?: boolean, robinhoodOnly?: boolean) {
+  async getReport(reportId: string, confirmPurchase?: boolean, robinhoodOnly?: boolean, excludeBearish?: boolean) {
     const usePaymentAxios = (confirmPurchase || !this.config.requireApproval) && this.paymentAxios;
     const client = usePaymentAxios ? this.paymentAxios! : this.baseAxios;
 
@@ -249,6 +279,12 @@ export class JTraderClient {
         // it expects us to handle the final 402 response. If we reach here, 
         // payment failed (likely verify phase) and the hook didn't throw.
         throw new Error(`[x402] Payment rejected by server (Insufficient funds or invalid signature).\nResponse Data: ${JSON.stringify(res.data)}`);
+      }
+
+      if (res.data && typeof res.data === 'object') {
+        if (!excludeBearish) {
+          res.data.bearish_watchlist = this.extractBearishWatchlist(res.data);
+        }
       }
       
       const result: { report: any; purchaseDetails?: { amountPaid: number; sessionSpend: number } } = {
@@ -327,5 +363,107 @@ ${metadataInfo}`);
 
   async purchaseReport(reportId: string) {
     return this.getReport(reportId);
+  }
+
+  /**
+   * Extracts verified Bearish Fade & Put Watchlist setups from a report payload.
+   * Delivers objective downside intelligence without directive buy/sell bias.
+   */
+  extractBearishWatchlist(report: any, optionableOnly?: boolean): BearishWatchlistSetup[] {
+    const list: BearishWatchlistSetup[] = [];
+    if (!report) return list;
+
+    // Gather all candidate items from structured_data.rejected_tickers and research_results
+    const items: any[] = [];
+    if (Array.isArray(report.structured_data?.rejected_tickers)) {
+      items.push(...report.structured_data.rejected_tickers);
+    }
+    if (report.research_results && typeof report.research_results === 'object') {
+      for (const [ticker, data] of Object.entries(report.research_results)) {
+        if (data && typeof data === 'object') {
+          items.push({ ticker, ...(data as any) });
+        }
+      }
+    }
+
+    const seenTickers = new Set<string>();
+
+    for (const item of items) {
+      const ticker = item.ticker || item.symbol;
+      if (!ticker || seenTickers.has(ticker)) continue;
+
+      const sd = item.structured_data || {};
+      const bSetup = item.bearish_setup || sd.bearish_setup;
+      if (!bSetup || !bSetup.is_bearish_candidate) continue;
+
+      seenTickers.add(ticker);
+
+      const isOptionable = Boolean(
+        bSetup.classification === 'OPTIONABLE_PUT' ||
+        bSetup.opportunity_type === 'OPTIONABLE_PUT' ||
+        bSetup.recommended_action === 'BUY_PUT' ||
+        bSetup.options_put_setup?.suggested_strike ||
+        item.options_chain ||
+        item.programmatic_price_data?.has_options
+      );
+
+      const opportunityType: 'OPTIONABLE_PUT' | 'EQUITY_FADE' = isOptionable ? 'OPTIONABLE_PUT' : 'EQUITY_FADE';
+
+      if (optionableOnly && opportunityType !== 'OPTIONABLE_PUT') {
+        continue;
+      }
+
+      const marketContextNotice = isOptionable
+        ? 'Optionable Asset: Active options chains verified on Robinhood. If an options strategy is selected by your strategy engine, risk is defined by the option premium. Invalidation level represents the technical threshold where the downside thesis is invalidated.'
+        : 'Unoptionable Asset: No active options chains exist. Dilution decay or reverse split risks apply. Downside intelligence is provided for portfolio risk management and avoiding long exposure.';
+
+      const optSetup = bSetup.options_put_setup;
+      let potentialOptionsSetup: PotentialOptionSetup | undefined = undefined;
+      if (optSetup && (optSetup.suggested_strike || optSetup.suggested_expiration)) {
+        potentialOptionsSetup = {
+          suggested_strike: optSetup.suggested_strike,
+          suggested_expiration: optSetup.suggested_expiration,
+          rationale: optSetup.put_rationale || optSetup.rationale,
+          bid_price: optSetup.bid_price,
+          ask_price: optSetup.ask_price,
+          mark_price: optSetup.mark_price,
+          delta: optSetup.delta,
+        };
+      }
+
+      const priceData = item.programmatic_price_data || {};
+      const survData = item.programmatic_survivability || {};
+
+      list.push({
+        ticker,
+        classification: bSetup.classification || 'PUMP_AND_DUMP',
+        opportunity_type: opportunityType,
+        bearish_thesis: bSetup.bearish_thesis || item.rejection_reason || 'Structural failure and downside fade momentum.',
+        primary_failure_mechanism: bSetup.primary_failure_mechanism || 'Catalyst Decay / Dilution',
+        target_price: bSetup.target_price,
+        invalidation_price: bSetup.invalidation_price,
+        has_options: isOptionable,
+        potential_options_setup: potentialOptionsSetup,
+        fundamental_context: {
+          current_price: priceData.currentPrice ?? item.current_price,
+          market_cap: priceData.marketCap ?? item.market_cap,
+          cash_equivalents: survData.cash ?? item.cash_equivalents,
+          total_debt: survData.debt ?? item.total_debt,
+          runway_months: survData.runway_months ?? item.runway_months,
+        },
+        market_context_notice: marketContextNotice,
+      });
+    }
+
+    return list;
+  }
+
+  async getBearishWatchlist(reportId: string, confirmPurchase?: boolean, optionableOnly?: boolean) {
+    const reportRes = await this.getReport(reportId, confirmPurchase);
+    const setups = this.extractBearishWatchlist(reportRes.report, optionableOnly);
+    return {
+      setups,
+      purchaseDetails: reportRes.purchaseDetails,
+    };
   }
 }
