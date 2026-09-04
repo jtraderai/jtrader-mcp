@@ -1,13 +1,21 @@
 #!/usr/bin/env node
 
-if (process.argv.includes('--help')) {
+import packageJson from '../package.json' with { type: 'json' };
+
+if (process.argv.includes('--version') || process.argv.includes('-v') || process.argv.includes('-V')) {
+  console.log(packageJson.version);
+  process.exit(0);
+}
+
+if (process.argv.includes('--help') || process.argv.includes('-h')) {
   console.log(`
-JTrader.ai MCP Server
+JTrader.ai MCP Server (v${packageJson.version})
 
 Usage: jtrader-mcp [options]
 
 Options:
-  --help      Show this help message
+  --help, -h       Show this help message
+  --version, -v    Show version number
 
 Environment Variables:
   JTRADER_API_KEY              Your JTrader.ai API Key (required for main paths)
@@ -52,7 +60,7 @@ const client = new JTraderClient({
 const server = new Server(
   {
     name: 'jtrader-mcp',
-    version: '1.0.0',
+    version: packageJson.version,
   },
   {
     capabilities: {
