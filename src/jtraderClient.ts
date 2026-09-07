@@ -6,6 +6,8 @@ import axios, { AxiosInstance } from 'axios';
 import { wrapAxiosWithPayment, x402Client } from '@x402/axios';
 import { ExactEvmScheme } from '@x402/evm/exact/client';
 
+export const DEFAULT_JTRADER_API_URL = 'https://api.jtrader.ai/api';
+
 export interface JTraderClientConfig {
   baseUrl?: string;
   apiKey?: string;
@@ -56,7 +58,7 @@ export class JTraderClient {
 
   constructor(private config: JTraderClientConfig) {
     this.baseAxios = axios.create({
-      baseURL: config.baseUrl || 'http://localhost:5106/api',
+      baseURL: config.baseUrl || DEFAULT_JTRADER_API_URL,
       headers: {
         'Content-Type': 'application/json',
       },
@@ -115,7 +117,7 @@ export class JTraderClient {
       });
 
       this.paymentAxios = wrapAxiosWithPayment(axios.create({
-        baseURL: config.baseUrl || 'http://localhost:5106/api',
+        baseURL: config.baseUrl || DEFAULT_JTRADER_API_URL,
         headers: {
           'Content-Type': 'application/json',
         },
@@ -205,7 +207,7 @@ export class JTraderClient {
     const nonce = nonceRes.data.nonce;
 
     // 2. Construct SIWE Message
-    const baseUrl = this.config.baseUrl || 'http://localhost:5106/api';
+    const baseUrl = this.config.baseUrl || DEFAULT_JTRADER_API_URL;
     const domain = new URL(baseUrl).hostname;
     const uri = baseUrl;
     const chainId = this.config.network === 'base-sepolia' ? baseSepolia.id : base.id;
@@ -227,7 +229,7 @@ export class JTraderClient {
     }
 
     const loginRes = await this.baseAxios.post('/agents/auth/siwx-login', payload);
-    this.jwtToken = loginRes.data.token;
+    this.jwtToken = loginRes.data.access_token || loginRes.data.token;
     
     // Clear the binding token after a successful login so it isn't sent again on token refresh.
     if (this.config.bindingToken) {
@@ -447,9 +449,9 @@ ${metadataInfo}`);
         fundamental_context: {
           current_price: priceData.currentPrice ?? item.current_price,
           market_cap: priceData.marketCap ?? item.market_cap,
-          cash_equivalents: survData.cash ?? item.cash_equivalents,
-          total_debt: survData.debt ?? item.total_debt,
-          runway_months: survData.runway_months ?? item.runway_months,
+          cash_equivalents: item.latest_cash_usd ?? survData.cash ?? item.cash_equivalents,
+          total_debt: item.total_debt_usd ?? survData.debt ?? item.total_debt,
+          runway_months: item.estimated_runway_months ?? survData.runway_months ?? item.runway_months,
         },
         market_context_notice: marketContextNotice,
       });

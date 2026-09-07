@@ -23,6 +23,8 @@ Environment Variables:
   JTRADER_REQUIRE_APPROVAL     Require approval for spending (default: true)
   JTRADER_MAX_SPEND_LIMIT      Max spend limit per transaction (default: 5.0)
   JTRADER_MAX_SESSION_SPEND    Max spend limit per session (default: 20.0)
+  JTRADER_API_URL              JTrader.ai API URL (default: https://api.jtrader.ai/api)
+  JTRADER_NETWORK              Base chain network (default: base)
 `);
   process.exit(0);
 }
@@ -44,8 +46,8 @@ if (WALLET_PRIVATE_KEY && !WALLET_PRIVATE_KEY.startsWith('0x')) {
 const REQUIRE_APPROVAL = process.env.JTRADER_REQUIRE_APPROVAL !== 'false';
 const MAX_SPEND_LIMIT = parseFloat(process.env.JTRADER_MAX_SPEND_LIMIT || '5.0');
 const MAX_SESSION_SPEND = parseFloat(process.env.JTRADER_MAX_SESSION_SPEND || '20.0');
-const BASE_URL = 'https://api.jtrader.ai/api';
-const NETWORK = 'base';
+const BASE_URL = process.env.JTRADER_API_URL || 'https://api.jtrader.ai/api';
+const NETWORK = process.env.JTRADER_NETWORK || 'base';
 
 const client = new JTraderClient({
   apiKey: API_KEY,
@@ -192,6 +194,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const result = await client.getReport(report_id, confirm_purchase, robinhood_only, exclude_bearish);
         const content: any[] = [];
         
+        if (result.purchaseDetails && result.report && typeof result.report === 'object') {
+          result.report._purchase_details = result.purchaseDetails;
+        }
+
         if (result.purchaseDetails) {
           content.push({
             type: 'text',

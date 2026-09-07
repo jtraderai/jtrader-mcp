@@ -5,12 +5,15 @@ const vi = {
   clearAllMocks: () => mock.restore(),
   spyOn: spyOn
 };
-import { JTraderClient } from '../jtraderClient.js';
+import { JTraderClient, DEFAULT_JTRADER_API_URL } from '../jtraderClient.js';
 import axios from 'axios';
 
 // Mock viem and @x402/axios
 vi.mock('viem/accounts', () => ({
-  privateKeyToAccount: vi.fn().mockReturnValue({ address: '0x123' }),
+  privateKeyToAccount: vi.fn().mockReturnValue({
+    address: '0x123',
+    signMessage: vi.fn().mockResolvedValue('0xsignature'),
+  }),
 }));
 
 vi.mock('@x402/evm/exact/client', () => ({
@@ -253,12 +256,62 @@ describe('JTraderClient', () => {
       expect(mockRequestConfig._retry).toBe(true);
       expect(retryResult.data).toBe('retried response');
     });
+
+    it('should extract access_token from siwx-login response and set Authorization header', async () => {
+      const client = new JTraderClient({
+        walletPrivateKey: MOCK_PRIVATE_KEY,
+      });
+
+      const mockNonce = 'test-nonce-123';
+      const mockToken = 'siwx-jwt-token-xyz';
+
+      // @ts-ignore
+      client.baseAxios.get = vi.fn().mockResolvedValue({ data: { nonce: mockNonce } });
+      // @ts-ignore
+      client.baseAxios.post = vi.fn().mockResolvedValue({ data: { access_token: mockToken } });
+
+      // @ts-ignore
+      await client.performSiwxLogin();
+
+      // @ts-ignore
+      expect(client.jwtToken).toBe(mockToken);
+      // @ts-ignore
+      expect(client.getAuthHeader()).toBe(`Bearer ${mockToken}`);
+    });
   });
 
   describe('Initialization', () => {
     it('throws error if neither API Key nor Private Key is provided', async () => {
       const client = new JTraderClient({});
       await expect(client.initialize()).rejects.toThrow('JTraderClient requires either JTRADER_API_KEY or JTRADER_WALLET_PRIVATE_KEY');
+    });
+
+    it('defaults to production API URL without localhost fallbacks', () => {
+      expect(DEFAULT_JTRADER_API_URL).toBe('https://api.jtrader.ai/api');
+
+      const client = new JTraderClient({ apiKey: 'jtr_live_123' });
+      expect((client as any).baseAxios.defaults.baseURL).toBe('https://api.jtrader.ai/api');
+    });
+
+    it('constructs SIWE message targeting api.jtrader.ai domain by default', async () => {
+      const client = new JTraderClient({
+        walletPrivateKey: MOCK_PRIVATE_KEY,
+      });
+
+      // @ts-ignore
+      client.baseAxios.get = vi.fn().mockResolvedValue({ data: { nonce: 'test-nonce-123' } });
+      const mockPost = vi.fn().mockResolvedValue({ data: { access_token: 'jwt-token-abc' } });
+      // @ts-ignore
+      client.baseAxios.post = mockPost;
+
+      // @ts-ignore
+      await client.performSiwxLogin();
+
+      expect(mockPost).toHaveBeenCalled();
+      const payload = mockPost.mock.calls[0][1];
+      expect(payload.message).toContain('api.jtrader.ai wants you to sign in with your Ethereum account:');
+      expect(payload.message).toContain('URI: https://api.jtrader.ai/api');
+      expect(payload.message).not.toContain('localhost');
     });
   });
 
@@ -383,6 +436,38 @@ describe('JTraderClient', () => {
       const res = await client.getBearishWatchlist('report-bear-123', false, true);
       expect(res.setups).toHaveLength(1);
       expect(res.setups[0].ticker).toBe('GPRO');
+    });
+
+    it('should populate fundamental_context from research_engine item properties (latest_cash_usd, total_debt_usd, estimated_runway_months)', () => {
+      const client = new JTraderClient({ apiKey: 'jtr_live_123' });
+      const reportFromResearchEngine = {
+        id: 'report-re-1',
+        research_results: {
+          DIFF: {
+            bearish_setup: {
+              is_bearish_candidate: true,
+              classification: 'OPTIONABLE_PUT',
+              target_price: 5.0,
+            },
+            current_price: 12.5,
+            market_cap: 500000000,
+            latest_cash_usd: 85000000,
+            total_debt_usd: 15000000,
+            estimated_runway_months: 24.5,
+            options_chain: true,
+          }
+        }
+      };
+
+      const setups = client.extractBearishWatchlist(reportFromResearchEngine);
+      expect(setups).toHaveLength(1);
+      const diff = setups[0];
+      expect(diff.ticker).toBe('DIFF');
+      expect(diff.fundamental_context.current_price).toBe(12.5);
+      expect(diff.fundamental_context.market_cap).toBe(500000000);
+      expect(diff.fundamental_context.cash_equivalents).toBe(85000000);
+      expect(diff.fundamental_context.total_debt).toBe(15000000);
+      expect(diff.fundamental_context.runway_months).toBe(24.5);
     });
   });
 });
