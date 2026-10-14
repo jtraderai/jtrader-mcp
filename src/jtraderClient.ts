@@ -29,10 +29,62 @@ export interface PotentialOptionSetup {
   delta?: number;
 }
 
+/** Strategy tag of pre-cutover moonshot reports (also the API's default for reports without a tag). */
+export const LEGACY_STRATEGY_VERSION = 'moonshot_legacy';
+/** Holding horizon growth picks are selected and scored for, used when the API does not send one. */
+export const DEFAULT_GROWTH_HORIZON_TRADING_DAYS = 20;
+
+export interface GrowthPick {
+  ticker: string;
+  sector?: string;
+  industry?: string;
+  /** Growth-score percentile within the run's candidate pool (0..1, 1 = best). This is the report's confidence_score. */
+  score_percentile?: number;
+  growth_score?: number;
+  growth_features?: Record<string, number | null>;
+  /** Last price the researcher saw when it accepted the pick. */
+  price_at_selection?: number;
+  market_cap?: number;
+  exchange?: string;
+  risk_rating?: string;
+  catalyst_timeframe?: string;
+  primary_catalyst?: string;
+  buy_thesis?: string;
+  valuation_context?: string;
+  key_risks: string[];
+}
+
+export interface GrowthRejection {
+  ticker: string;
+  rejection_reason?: string;
+  /** Mechanical gates the ticker failed (e.g. small_cap, low_growth, extended_runup); empty for judgment rejections. */
+  gate_flags: string[];
+  /** True when the researcher flagged a structural risk (see the structural-risk watchlist). */
+  structural_risk: boolean;
+}
+
+export interface GrowthPicksResult {
+  report_id: string;
+  strategy_version: string;
+  is_legacy: boolean;
+  horizon_trading_days: number | null;
+  created_at?: string;
+  completed_at?: string;
+  /** Accepted picks, best score percentile first. */
+  picks: GrowthPick[];
+  rejected: GrowthRejection[];
+  notes: string[];
+}
+
 export interface BearishWatchlistSetup {
   ticker: string;
   classification: string;
+  /**
+   * OPTIONABLE_PUT only when the report itself produced a put setup; EQUITY_FADE otherwise (including every growth
+   * structural-risk flag, whether or not the ticker has listed options).
+   */
   opportunity_type: 'OPTIONABLE_PUT' | 'EQUITY_FADE';
+  strategy_version: string;
   bearish_thesis: string;
   primary_failure_mechanism: string;
   target_price?: number;
@@ -368,12 +420,13 @@ ${metadataInfo}`);
   }
 
   /**
-   * Extracts verified Bearish Fade & Put Watchlist setups from a report payload.
-   * Delivers objective downside intelligence without directive buy/sell bias.
+   * Extracts the structural-risk / bearish watchlist from a report payload.
+   * The opportunity type comes from the report's own setup: listed options alone never turn a flag into a put play.
    */
   extractBearishWatchlist(report: any, optionableOnly?: boolean): BearishWatchlistSetup[] {
     const list: BearishWatchlistSetup[] = [];
     if (!report) return list;
+    const strategyVersion = report.strategy_version || LEGACY_STRATEGY_VERSION;
 
     // Gather all candidate items from structured_data.rejected_tickers and research_results
     const items: any[] = [];
@@ -400,24 +453,36 @@ ${metadataInfo}`);
 
       seenTickers.add(ticker);
 
-      const isOptionable = Boolean(
-        bSetup.classification === 'OPTIONABLE_PUT' ||
-        bSetup.opportunity_type === 'OPTIONABLE_PUT' ||
-        bSetup.recommended_action === 'BUY_PUT' ||
-        bSetup.options_put_setup?.suggested_strike ||
-        item.options_chain ||
-        item.programmatic_price_data?.has_options
+      // A put play only when the report itself proposed one. Growth structural-risk flags are EQUITY_FADE by design.
+      const isExplicitEquityFade = bSetup.opportunity_type === 'EQUITY_FADE';
+      const isReportPutSetup =
+        !isExplicitEquityFade &&
+        Boolean(
+          bSetup.classification === 'OPTIONABLE_PUT' ||
+            bSetup.opportunity_type === 'OPTIONABLE_PUT' ||
+            bSetup.recommended_action === 'BUY_PUT' ||
+            bSetup.options_put_setup?.suggested_strike
+        );
+      const hasListedOptions = Boolean(
+        isReportPutSetup || item.options_chain || item.programmatic_price_data?.has_options
       );
 
-      const opportunityType: 'OPTIONABLE_PUT' | 'EQUITY_FADE' = isOptionable ? 'OPTIONABLE_PUT' : 'EQUITY_FADE';
+      const opportunityType: 'OPTIONABLE_PUT' | 'EQUITY_FADE' = isReportPutSetup ? 'OPTIONABLE_PUT' : 'EQUITY_FADE';
 
       if (optionableOnly && opportunityType !== 'OPTIONABLE_PUT') {
         continue;
       }
 
-      const marketContextNotice = isOptionable
-        ? 'Optionable Asset: Active options chains verified on Robinhood. If an options strategy is selected by your strategy engine, risk is defined by the option premium. Invalidation level represents the technical threshold where the downside thesis is invalidated.'
-        : 'Unoptionable Asset: No active options chains exist. Dilution decay or reverse split risks apply. Downside intelligence is provided for portfolio risk management and avoiding long exposure.';
+      const isStructuralRisk = bSetup.classification === 'STRUCTURAL_RISK';
+      let marketContextNotice =
+        'Equity Fade: No put setup was produced for this ticker. Downside intelligence is provided for portfolio risk management and avoiding long exposure.';
+      if (isReportPutSetup) {
+        marketContextNotice =
+          'Optionable Asset: The report produced a put setup for this ticker. If an options strategy is selected by your strategy engine, risk is defined by the option premium. Invalidation level represents the technical threshold where the downside thesis is invalidated.';
+      } else if (isStructuralRisk) {
+        marketContextNotice =
+          'Structural Risk Flag: The growth researcher rejected this ticker and flagged a structural risk. No put setup was produced and these flags have no measured track record as short signals. Use it to avoid or reduce long exposure, not to open bearish positions.';
+      }
 
       const optSetup = bSetup.options_put_setup;
       let potentialOptionsSetup: PotentialOptionSetup | undefined = undefined;
@@ -438,13 +503,14 @@ ${metadataInfo}`);
 
       list.push({
         ticker,
-        classification: bSetup.classification || 'PUMP_AND_DUMP',
+        classification: bSetup.classification || 'UNCLASSIFIED',
         opportunity_type: opportunityType,
-        bearish_thesis: bSetup.bearish_thesis || item.rejection_reason || 'Structural failure and downside fade momentum.',
-        primary_failure_mechanism: bSetup.primary_failure_mechanism || 'Catalyst Decay / Dilution',
+        strategy_version: strategyVersion,
+        bearish_thesis: bSetup.bearish_thesis || item.rejection_reason || 'No thesis provided.',
+        primary_failure_mechanism: bSetup.primary_failure_mechanism || 'Unspecified',
         target_price: bSetup.target_price,
         invalidation_price: bSetup.invalidation_price,
-        has_options: isOptionable,
+        has_options: hasListedOptions,
         potential_options_setup: potentialOptionsSetup,
         fundamental_context: {
           current_price: priceData.currentPrice ?? item.current_price,
@@ -458,6 +524,95 @@ ${metadataInfo}`);
     }
 
     return list;
+  }
+
+  /**
+   * Builds the compact growth view of a report: accepted picks (best score percentile first) with the fields a
+   * trading strategy needs, plus rejected tickers with their gate flags as an avoid list.
+   */
+  extractGrowthPicks(report: any): GrowthPicksResult {
+    const payload = report || {};
+    const strategyVersion: string = payload.strategy_version || LEGACY_STRATEGY_VERSION;
+    const isLegacy = strategyVersion === LEGACY_STRATEGY_VERSION;
+    let horizon: number | null = isLegacy ? null : DEFAULT_GROWTH_HORIZON_TRADING_DAYS;
+    if (payload.horizon_trading_days !== undefined) {
+      horizon = payload.horizon_trading_days;
+    }
+
+    const picks: GrowthPick[] = [];
+    const rejected: GrowthRejection[] = [];
+    const results = payload.research_results && typeof payload.research_results === 'object' ? payload.research_results : {};
+
+    for (const [ticker, raw] of Object.entries(results)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const item = raw as any;
+      const sd = item.structured_data || {};
+      if (item.accepted) {
+        picks.push({
+          ticker,
+          sector: item.sector,
+          industry: item.industry,
+          score_percentile: item.confidence_score,
+          growth_score: item.growth_score,
+          growth_features: item.growth_features,
+          price_at_selection: item.current_price ?? item.programmatic_price_data?.currentPrice ?? sd.price,
+          market_cap: item.market_cap ?? sd.market_cap,
+          exchange: item.exchange,
+          risk_rating: sd.risk_rating ?? item.risk_rating,
+          catalyst_timeframe: sd.catalyst_timeframe,
+          primary_catalyst: sd.primary_catalyst,
+          buy_thesis: sd.buy_thesis,
+          valuation_context: sd.valuation_context,
+          key_risks: Array.isArray(sd.key_risks) ? sd.key_risks : [],
+        });
+        continue;
+      }
+      const bSetup = item.bearish_setup || sd.bearish_setup || {};
+      rejected.push({
+        ticker,
+        rejection_reason: item.rejection_reason,
+        gate_flags: Array.isArray(item.gate_flags) ? item.gate_flags : [],
+        structural_risk: Boolean(bSetup.is_bearish_candidate),
+      });
+    }
+
+    const percentileOrLowest = (p: GrowthPick) => (typeof p.score_percentile === 'number' ? p.score_percentile : -1);
+    picks.sort((a, b) => percentileOrLowest(b) - percentileOrLowest(a));
+
+    const notes: string[] = [];
+    if (isLegacy) {
+      notes.push(
+        'Legacy moonshot report: these picks were not selected with the growth gates or quant score, and score_percentile is the old LLM conviction. Do not size or time growth positions from it.'
+      );
+    } else {
+      notes.push(
+        `Picks target excess return vs SPY over ${horizon ?? DEFAULT_GROWTH_HORIZON_TRADING_DAYS} trading days. score_percentile ranks the pick within this run's candidate pool; it is not a probability.`
+      );
+    }
+    if (picks.length === 0) {
+      notes.push('No ticker passed the gates and verdict in this run. That is a valid outcome, not an error.');
+    }
+
+    return {
+      report_id: payload.id,
+      strategy_version: strategyVersion,
+      is_legacy: isLegacy,
+      horizon_trading_days: horizon,
+      created_at: payload.created_at,
+      completed_at: payload.completed_at,
+      picks,
+      rejected,
+      notes,
+    };
+  }
+
+  async getGrowthPicks(reportId: string, confirmPurchase?: boolean, robinhoodOnly?: boolean) {
+    const reportRes = await this.getReport(reportId, confirmPurchase, robinhoodOnly, true);
+    const result = this.extractGrowthPicks({ id: reportId, ...reportRes.report });
+    return {
+      result,
+      purchaseDetails: reportRes.purchaseDetails,
+    };
   }
 
   async getBearishWatchlist(reportId: string, confirmPurchase?: boolean, optionableOnly?: boolean) {

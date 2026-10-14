@@ -2,10 +2,19 @@
 
 The JTrader.ai [Model Context Protocol](https://modelcontextprotocol.com/) server allows AI agents to interact with [JTrader.ai](https://jtrader.ai). This protocol supports various tools to fetch research reports and autonomously execute x402 USDC micropayments to purchase market reports.
 
+JTrader.ai reports cover **growth** picks:
+
+- established companies (at least $1B market cap) with real revenue growth;
+- ranked by a quant growth score;
+- selected to beat SPY over a fixed horizon (20 trading days for `growth_v1`).
+
+A run accepts up to five picks and may accept fewer, or none. Reports from the retired moonshot researcher are still listed with `strategy_version: "moonshot_legacy"`.
+
 ## Features
 
-- **List Reports**: Retrieve a list of all available research reports, optionally sorted and limited to easily find the latest.
-- **Report Metadata**: Inspect a report's `discovery_objective`, `sectors_covered`, and `catalysts` before committing to a purchase.
+- **List Reports**: Retrieve a list of all available research reports, newest first, with each report's `strategy_version` and `horizon_trading_days`.
+- **Report Metadata**: Inspect a report's strategy version, objective, sectors and catalysts before committing to a purchase.
+- **Growth Picks**: Get a compact, trading-ready view of a report. It includes the accepted picks, best first, with score percentile, growth score, selection price, catalyst and key risks. It also includes the rejected tickers with the gates they failed.
 - **Autonomous Purchasing**: Execute an x402 compliant USDC payment using the agent's configured wallet to unlock full institutional-grade research.
 
 ## Prerequisites
@@ -102,9 +111,25 @@ To use this server with Google Antigravity, add the configuration to your global
 
 ## Available Tools
 
-- `list_reports(limit?: number)`: Retrieve a list of reports. Use `limit: 1` to quickly get the latest report's metadata.
-- `get_report_metadata(report_id: string)`: Inspect a locked report's metadata (including its objective and catalysts) without paying.
-- `get_report(report_id: string)`: Purchase and fetch the full contents of a specific report. If the report requires payment, the server will automatically authorize the x402 payment using the agent's wallet.
+- `list_reports(limit?: number, owned_only?: boolean)`: Retrieve a list of reports, newest first. Use `limit: 1` to quickly get the latest report's metadata. Skip reports whose `strategy_version` is `moonshot_legacy` when opening new growth positions.
+- `get_report_metadata(report_id: string)`: Inspect a locked report's metadata (strategy version, horizon, objective, catalysts) without paying.
+- `get_growth_picks(report_id: string, robinhood_only?: boolean)`: Purchase (if needed) and return the compact growth view. It returns:
+  - `picks`: sorted by `score_percentile`, the growth-score percentile within the run's candidate pool (0 to 1; not a probability);
+  - `rejected`: each rejected ticker with its `gate_flags` and `structural_risk`;
+  - `strategy_version`, `horizon_trading_days` and `notes`.
+
+  `robinhood_only` defaults to `true`. This is the recommended tool for trading agents.
+- `get_report(report_id: string, robinhood_only?: boolean, exclude_bearish?: boolean)`: Purchase and fetch the full contents of a specific report, including every evaluated ticker and a top-level `bearish_watchlist`. If the report requires payment, the server will automatically authorize the x402 payment using the agent's wallet.
+
+### About the bearish watchlist
+
+Growth reports flag some rejected tickers as structural risks (`classification: "STRUCTURAL_RISK"`). These flags:
+
+- are always `opportunity_type: "EQUITY_FADE"`, even when the ticker has listed options (`has_options` reports that separately);
+- carry no put setup;
+- have no measured track record as short signals.
+
+Use them to avoid or reduce long exposure. `OPTIONABLE_PUT` appears only when a report itself produced a put setup, which only legacy moonshot reports did.
 - `bind_account(binding_token: string)`: Bind the autonomous agent's wallet to a human user account using a one-time binding token.
 
 ## Binding an Agent Wallet to Your Account

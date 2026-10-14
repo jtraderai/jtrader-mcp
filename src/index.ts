@@ -35,7 +35,11 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
-import { JTraderClient } from './jtraderClient.js';
+import {
+  DEFAULT_GROWTH_HORIZON_TRADING_DAYS,
+  JTraderClient,
+  LEGACY_STRATEGY_VERSION,
+} from './jtraderClient.js';
 
 // Load configuration from environment variables
 const API_KEY = process.env.JTRADER_API_KEY;
@@ -76,7 +80,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
     tools: [
       {
         name: 'list_reports',
-        description: 'Retrieve a list of research reports currently accessible to the agent. Some reports may be locked until purchased. Returns summary metadata including accepted_tickers_count, bearish_candidates_count, preview_catalysts, preview_bearish_tickers, and discovery_objective. You can optionally filter to only see reports you own, and limit the number of reports returned. Reports you own will include a purchased_at timestamp.',
+        description: `Retrieve JTrader.ai growth research reports accessible to the agent, newest first. Some reports may be locked until purchased. Each report's summary includes strategy_version, horizon_trading_days, accepted_tickers_count, bearish_candidates_count, preview_catalysts, preview_bearish_tickers and discovery_objective. Reports with strategy_version "${LEGACY_STRATEGY_VERSION}" were produced by the retired moonshot researcher and should not drive new growth positions. You can optionally filter to only see reports you own, and limit the number of reports returned. Reports you own include a purchased_at timestamp.`,
         inputSchema: {
           type: 'object',
           properties: {
@@ -94,7 +98,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: 'get_report_metadata',
-        description: 'Fetch ONLY the metadata for a specific research report by ID without triggering a payment. Useful for inspecting a report\'s discovery_objective, accepted_tickers_count, preview_catalysts, and preview_bearish_tickers before deciding to purchase it.',
+        description: 'Fetch ONLY the metadata for a specific research report by ID without triggering a payment. Useful for checking a report\'s strategy_version, horizon_trading_days, discovery_objective, accepted_tickers_count, preview_catalysts and preview_bearish_tickers before deciding to purchase it.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -108,8 +112,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
 
       {
-        name: 'get_report',
-        description: 'Fetch the full contents of a specific research report by ID. If the report requires payment and you have a configured wallet, this tool will automatically execute an x402 USDC micropayment to purchase it. Returns both accepted_tickers (bullish opportunities) and a top-level bearish_watchlist (objective downside intelligence and options setups) by default. WARNING: This tool executes a non-refundable financial transaction. You MUST evaluate the report using get_report_metadata to confirm relevance and price before calling this tool.',
+        name: 'get_growth_picks',
+        description: `Fetch a compact, trading-ready view of a growth research report: the accepted picks (best first) and the rejected tickers as an avoid list. Each pick includes score_percentile (the growth-score percentile within the run's candidate pool, 0..1, 1 = best; not a probability), growth_score, growth_features, price_at_selection, sector, risk_rating, catalyst_timeframe, primary_catalyst, buy_thesis, valuation_context and key_risks. The result also carries strategy_version, horizon_trading_days (picks target excess return vs SPY over that many trading days, ${DEFAULT_GROWTH_HORIZON_TRADING_DAYS} for growth_v1) and notes. A run may accept fewer than five picks, or none. Rejected tickers carry gate_flags (mechanical screens they failed) and structural_risk. Prefer this tool over get_report for making trading decisions. If the report requires payment and you have a configured wallet, this tool automatically executes the same x402 USDC micropayment as get_report. WARNING: that is a non-refundable financial transaction. Check the report with get_report_metadata first.`,
         inputSchema: {
           type: 'object',
           properties: {
@@ -119,11 +123,35 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
             robinhood_only: {
               type: 'boolean',
-              description: 'When true, the report content is filtered to only include tickers and trade recommendations that are supported on the Robinhood platform (e.g. US-listed equities and ETFs). Options plays, crypto assets, and other instrument types unavailable on Robinhood are excluded. Set this to true when the user has indicated they trade on Robinhood or only wants actionable picks they can execute on Robinhood.',
+              description: 'When true (default), tickers that are only tradable on Fidelity are removed.',
+            },
+            ...(REQUIRE_APPROVAL ? {
+              confirm_purchase: {
+                type: 'boolean',
+                description: 'Set this to true ONLY if you have explicitly asked the user for permission to spend USDC and they have approved it.',
+              }
+            } : {})
+          },
+          required: ['report_id'],
+        },
+      },
+      {
+        name: 'get_report',
+        description: 'Fetch the full contents of a specific research report by ID, including every evaluated ticker in research_results (accepted and rejected) and a top-level bearish_watchlist. For trading decisions prefer get_growth_picks, which returns the same data in a compact form. The bearish_watchlist holds tickers the researcher flagged as structural risks. Their opportunity_type is EQUITY_FADE unless the report itself produced a put setup; growth reports do not produce put setups, and the flags have no measured track record as short signals, so use them to avoid long exposure. If the report requires payment and you have a configured wallet, this tool will automatically execute an x402 USDC micropayment to purchase it. WARNING: This tool executes a non-refundable financial transaction. You MUST evaluate the report using get_report_metadata to confirm relevance and price before calling this tool.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            report_id: {
+              type: 'string',
+              description: 'The unique ID of the report to fetch or purchase.',
+            },
+            robinhood_only: {
+              type: 'boolean',
+              description: 'When true, tickers that are only tradable on Fidelity are removed from research_results. Set this to true when the user trades on Robinhood.',
             },
             exclude_bearish: {
               type: 'boolean',
-              description: 'When true, excludes the Bearish Fade & Put Watchlist from the returned report payload. Defaults to false (the bearish watchlist is included by default).',
+              description: 'When true, excludes the structural-risk / bearish watchlist from the returned report payload. Defaults to false (the watchlist is included by default).',
             },
             ...(REQUIRE_APPROVAL ? {
               confirm_purchase: {
@@ -208,6 +236,28 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         content.push({
           type: 'text',
           text: JSON.stringify(result.report, null, 2),
+        });
+
+        return { content };
+      }
+      case 'get_growth_picks': {
+        const { report_id, confirm_purchase, robinhood_only } = request.params.arguments as { report_id: string; confirm_purchase?: boolean; robinhood_only?: boolean };
+        if (!report_id) {
+          throw new Error('report_id is required');
+        }
+        const { result, purchaseDetails } = await client.getGrowthPicks(report_id, confirm_purchase, robinhood_only ?? true);
+        const content: any[] = [];
+
+        if (purchaseDetails) {
+          content.push({
+            type: 'text',
+            text: `[PURCHASE CONFIRMATION] Successfully purchased report ${report_id} for ${purchaseDetails.amountPaid.toFixed(2)} USDC. Total session spend is now ${purchaseDetails.sessionSpend.toFixed(2)} USDC.`,
+          });
+        }
+
+        content.push({
+          type: 'text',
+          text: JSON.stringify(result, null, 2),
         });
 
         return { content };

@@ -382,7 +382,7 @@ describe('JTraderClient', () => {
       expect(weto).toBeDefined();
       expect(weto.opportunity_type).toBe('EQUITY_FADE');
       expect(weto.has_options).toBe(false);
-      expect(weto.market_context_notice).toContain('Unoptionable Asset');
+      expect(weto.market_context_notice).toContain('Equity Fade');
       expect(weto.target_price).toBe(0.15);
       expect(weto.invalidation_price).toBe(0.85);
       expect(weto.fundamental_context.cash_equivalents).toBe(50000);
@@ -468,6 +468,149 @@ describe('JTraderClient', () => {
       expect(diff.fundamental_context.cash_equivalents).toBe(85000000);
       expect(diff.fundamental_context.total_debt).toBe(15000000);
       expect(diff.fundamental_context.runway_months).toBe(24.5);
+    });
+
+    it('should keep growth structural-risk flags as EQUITY_FADE even when the ticker has listed options', () => {
+      const client = new JTraderClient({ apiKey: 'jtr_live_123' });
+      const growthReport = {
+        id: 'report-growth-1',
+        strategy_version: 'growth_v1',
+        research_results: {
+          BIGCO: {
+            accepted: false,
+            rejection_reason: 'Guidance cut and a pending equity offering.',
+            bearish_setup: {
+              is_bearish_candidate: true,
+              classification: 'STRUCTURAL_RISK',
+              opportunity_type: 'EQUITY_FADE',
+              bearish_thesis: 'Guidance cut and a pending equity offering.',
+              primary_failure_mechanism: 'Dilution',
+              recommended_action: 'SHORT_OR_AVOID',
+            },
+            programmatic_price_data: { currentPrice: 42.0, has_options: true },
+          },
+        },
+      };
+
+      const setups = client.extractBearishWatchlist(growthReport);
+      expect(setups).toHaveLength(1);
+      expect(setups[0].opportunity_type).toBe('EQUITY_FADE');
+      expect(setups[0].has_options).toBe(true);
+      expect(setups[0].strategy_version).toBe('growth_v1');
+      expect(setups[0].market_context_notice).toContain('Structural Risk Flag');
+      expect(setups[0].potential_options_setup).toBeUndefined();
+
+      // Not a put play, so the optionable-only view is empty
+      expect(client.extractBearishWatchlist(growthReport, true)).toHaveLength(0);
+    });
+
+    it('should tag setups from untagged reports as legacy', () => {
+      const client = new JTraderClient({ apiKey: 'jtr_live_123' });
+      const setups = client.extractBearishWatchlist(mockReportWithBearish);
+      expect(setups.every(s => s.strategy_version === 'moonshot_legacy')).toBe(true);
+    });
+  });
+
+  describe('Growth Picks', () => {
+    const growthReport = {
+      id: 'report-g-1',
+      strategy_version: 'growth_v1',
+      horizon_trading_days: 20,
+      created_at: '2026-10-15T11:00:00Z',
+      research_results: {
+        MIDCO: {
+          accepted: true,
+          confidence_score: 0.62,
+          growth_score: 0.41,
+          growth_features: { revenue_growth: 0.22 },
+          sector: 'Industrials',
+          current_price: 48.1,
+          market_cap: 3_200_000_000,
+          structured_data: {
+            risk_rating: 'Moderate Risk',
+            catalyst_timeframe: 'Medium-term (1-2 months)',
+            primary_catalyst: 'Backlog up 30% year over year.',
+            buy_thesis: 'Compounding backlog with expanding margins.',
+            key_risks: ['Business risk: a', 'Valuation risk: b', 'Financial risk: c', 'Market risk: d'],
+          },
+        },
+        TOPCO: {
+          accepted: true,
+          confidence_score: 0.95,
+          growth_score: 0.88,
+          current_price: 120.5,
+          structured_data: { key_risks: ['Valuation risk: rich multiple'] },
+        },
+        SMALLCO: {
+          accepted: false,
+          rejection_reason: 'Market cap below the $1B floor.',
+          gate_flags: ['small_cap'],
+          bearish_setup: { is_bearish_candidate: false },
+        },
+        RISKCO: {
+          accepted: false,
+          rejection_reason: 'Pending equity offering.',
+          gate_flags: [],
+          bearish_setup: { is_bearish_candidate: true, classification: 'STRUCTURAL_RISK' },
+        },
+      },
+    };
+
+    it('should return accepted picks best-first with trading fields and an avoid list', () => {
+      const client = new JTraderClient({ apiKey: 'jtr_live_123' });
+      const res = client.extractGrowthPicks(growthReport);
+
+      expect(res.report_id).toBe('report-g-1');
+      expect(res.strategy_version).toBe('growth_v1');
+      expect(res.is_legacy).toBe(false);
+      expect(res.horizon_trading_days).toBe(20);
+      expect(res.picks.map(p => p.ticker)).toEqual(['TOPCO', 'MIDCO']);
+
+      const mid = res.picks[1];
+      expect(mid.score_percentile).toBe(0.62);
+      expect(mid.price_at_selection).toBe(48.1);
+      expect(mid.risk_rating).toBe('Moderate Risk');
+      expect(mid.catalyst_timeframe).toBe('Medium-term (1-2 months)');
+      expect(mid.key_risks).toHaveLength(4);
+      expect(mid.growth_features).toEqual({ revenue_growth: 0.22 });
+
+      const small = res.rejected.find(r => r.ticker === 'SMALLCO')!;
+      expect(small.gate_flags).toEqual(['small_cap']);
+      expect(small.structural_risk).toBe(false);
+      expect(res.rejected.find(r => r.ticker === 'RISKCO')!.structural_risk).toBe(true);
+      expect(res.notes[0]).toContain('20 trading days');
+    });
+
+    it('should flag legacy moonshot reports and give them no horizon', () => {
+      const client = new JTraderClient({ apiKey: 'jtr_live_123' });
+      const res = client.extractGrowthPicks({
+        id: 'old-1',
+        research_results: { OLD: { accepted: true, confidence_score: 88 } },
+      });
+      expect(res.strategy_version).toBe('moonshot_legacy');
+      expect(res.is_legacy).toBe(true);
+      expect(res.horizon_trading_days).toBeNull();
+      expect(res.notes[0]).toContain('Legacy moonshot report');
+    });
+
+    it('should say so when a run accepted no picks', () => {
+      const client = new JTraderClient({ apiKey: 'jtr_live_123' });
+      const res = client.extractGrowthPicks({ id: 'empty-1', strategy_version: 'growth_v1', research_results: {} });
+      expect(res.picks).toHaveLength(0);
+      expect(res.horizon_trading_days).toBe(20);
+      expect(res.notes.some(n => n.includes('valid outcome'))).toBe(true);
+    });
+
+    it('should fetch the report (robinhood filtered, without the watchlist) for getGrowthPicks', async () => {
+      const client = new JTraderClient({ apiKey: 'jtr_live_123' });
+      const mockBaseAxiosGet = vi.fn().mockResolvedValue({ data: { ...growthReport } });
+      // @ts-ignore
+      client.baseAxios = { get: mockBaseAxiosGet };
+
+      const { result } = await client.getGrowthPicks('report-g-1', false, true);
+      expect(mockBaseAxiosGet.mock.calls[0][0]).toBe('/agents/research/reports/report-g-1?robinhood_only=true');
+      expect(result.picks[0].ticker).toBe('TOPCO');
+      expect((result as any).bearish_watchlist).toBeUndefined();
     });
   });
 });
