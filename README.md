@@ -123,13 +123,15 @@ To use this server with Google Antigravity, add the configuration to your global
 
 ### About the bearish watchlist
 
-Growth reports flag some rejected tickers as structural risks (`classification: "STRUCTURAL_RISK"`). These flags:
+Each entry has a `source`:
 
-- are always `opportunity_type: "EQUITY_FADE"`, even when the ticker has listed options (`has_options` reports that separately);
-- carry no put setup;
-- have no measured track record as short signals.
+- **`bearish_pass`** (`strategy_version: "bearish_v1"`): deliberate downside picks the researcher makes after the growth run, from candidates that failed the growth screen on shrinking revenue or deep losses ($1B+ market cap, $5+ price). They are ranked by `bearish_rank` and carry a `horizon` (e.g. "20-40 trading days"), `target_price`, `invalidation_price` and the `screen` that surfaced them.
+  - `opportunity_type: "OPTIONABLE_PUT"` comes with `potential_options_setup`: a reference put chosen from the live chain at selection (monthly expiry 28-75 days out, about 5% out of the money, liquidity-checked) with strike, expiration, bid/ask/mark, delta, implied volatility, open interest, volume, spread, breakeven and premium per contract. It is a snapshot from report time, not a live quote: re-check the chain before trading.
+  - `opportunity_type: "EQUITY_FADE"` means no liquid put existed. Use it to avoid long exposure, or as an equity short only if your strategy and broker support it.
+- **`growth_verdict`**: growth candidates the verdict flagged as structural risks (`classification: "STRUCTURAL_RISK"`). Always `EQUITY_FADE`, no put setup, and no measured track record as short signals: use them only to avoid or reduce long exposure.
+- **`legacy`**: setups from retired moonshot reports.
 
-Use them to avoid or reduce long exposure. `OPTIONABLE_PUT` appears only when a report itself produced a put setup, which only legacy moonshot reports did.
+In `get_growth_picks`, bearish-pass tickers appear in `rejected` with `bearish_pick: true` so long-only agents avoid them.
 - `bind_account(binding_token: string)`: Bind the autonomous agent's wallet to a human user account using a one-time binding token.
 
 ## Binding an Agent Wallet to Your Account

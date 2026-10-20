@@ -509,6 +509,153 @@ describe('JTraderClient', () => {
       const setups = client.extractBearishWatchlist(mockReportWithBearish);
       expect(setups.every(s => s.strategy_version === 'moonshot_legacy')).toBe(true);
     });
+
+    // Shapes copied from a real bearish-pass report (GME put, TR fade), trimmed.
+    const bearishPassReport = {
+      id: 'report-bp-1',
+      strategy_version: 'growth_v1',
+      research_results: {
+        GME: {
+          accepted: false,
+          strategy_version: 'bearish_v1',
+          research_pass: 'bearish',
+          bearish_rank: 1,
+          rejection_reason: 'Year-over-year revenue growth is below 15%.',
+          current_price: 26.44,
+          market_cap: 13_339_006_175,
+          bearish_setup: {
+            classification: 'OPTIONABLE_PUT',
+            play_type: 'options_put',
+            is_bearish_candidate: true,
+            source: 'bearish_pass',
+            primary_failure_mechanism: 'Shrinking Core Revenue + Stretched Valuation After Rally',
+            screen: { revenue_growth: -0.187, runup_10d_pct: 8.5, rank: 1, reasons: ['shrinking_revenue'] },
+            opportunity_type: 'OPTIONABLE_PUT',
+            horizon: '20-40 trading days',
+            bearish_thesis: 'Core revenue is shrinking while the multiple is stretched.',
+            options_put_setup: {
+              put_rationale: '5% out of the money, 32 days to expiry.',
+              delta: -0.329,
+              days_to_expiry: 32,
+              open_interest: 4076,
+              implied_volatility: 55.8,
+              breakeven_price: 23.97,
+              suggested_expiration: '2026-11-20',
+              instrument_id: '47de4e30',
+              underlying_price: 26.39,
+              volume: 440,
+              quoted_at: '2026-10-20T02:46:35+00:00',
+              ask: 1.1,
+              breakeven_move_pct: -9.2,
+              premium_per_contract: 103.0,
+              mark: 1.03,
+              spread_pct: 13.6,
+              bid: 0.96,
+              suggested_strike: 25.0,
+            },
+            recommended_action: 'SHORT_OR_AVOID',
+            invalidation_price: 28.5,
+            target_price: 23.24,
+          },
+        },
+        TR: {
+          accepted: false,
+          strategy_version: 'bearish_v1',
+          research_pass: 'bearish',
+          bearish_rank: 2,
+          rejection_reason: 'Year-over-year revenue growth is below 15%.',
+          bearish_setup: {
+            classification: 'STRUCTURAL_RISK',
+            play_type: 'equity_fade',
+            is_bearish_candidate: true,
+            source: 'bearish_pass',
+            opportunity_type: 'EQUITY_FADE',
+            horizon: '20-40 trading days',
+            bearish_thesis: 'Zero growth at a 30x multiple.',
+            primary_failure_mechanism: 'Stretched Valuation on Zero-Growth / Margin Compression',
+            options_put_setup: null,
+            recommended_action: 'SHORT_OR_AVOID',
+            invalidation_price: 40.0,
+            target_price: 34.44,
+          },
+        },
+        BE: { accepted: true, strategy_version: 'growth_v1', confidence_score: 1.0, structured_data: { key_risks: [] } },
+      },
+    };
+
+    it('should map a bearish-pass put setup with the full contract snapshot', () => {
+      const client = new JTraderClient({ apiKey: 'jtr_live_123' });
+      const setups = client.extractBearishWatchlist(bearishPassReport);
+      const gme = setups.find(s => s.ticker === 'GME')!;
+      expect(gme.opportunity_type).toBe('OPTIONABLE_PUT');
+      expect(gme.source).toBe('bearish_pass');
+      expect(gme.strategy_version).toBe('bearish_v1');
+      expect(gme.play_type).toBe('options_put');
+      expect(gme.bearish_rank).toBe(1);
+      expect(gme.horizon).toBe('20-40 trading days');
+      expect(gme.target_price).toBe(23.24);
+      expect(gme.invalidation_price).toBe(28.5);
+      expect(gme.screen?.reasons).toEqual(['shrinking_revenue']);
+      expect(gme.market_context_notice).toContain('Bearish Pass Put Setup');
+      expect(gme.potential_options_setup).toMatchObject({
+        suggested_strike: 25.0,
+        suggested_expiration: '2026-11-20',
+        bid_price: 0.96,
+        ask_price: 1.1,
+        mark_price: 1.03,
+        delta: -0.329,
+        days_to_expiry: 32,
+        implied_volatility: 55.8,
+        open_interest: 4076,
+        spread_pct: 13.6,
+        premium_per_contract: 103.0,
+        breakeven_price: 23.97,
+        breakeven_move_pct: -9.2,
+        quoted_at: '2026-10-20T02:46:35+00:00',
+      });
+    });
+
+    it('should map a bearish-pass equity fade as a deliberate pick, not a growth structural-risk flag', () => {
+      const client = new JTraderClient({ apiKey: 'jtr_live_123' });
+      const tr = client.extractBearishWatchlist(bearishPassReport).find(s => s.ticker === 'TR')!;
+      expect(tr.opportunity_type).toBe('EQUITY_FADE');
+      expect(tr.source).toBe('bearish_pass');
+      expect(tr.play_type).toBe('equity_fade');
+      expect(tr.has_options).toBe(false);
+      expect(tr.potential_options_setup).toBeUndefined();
+      expect(tr.market_context_notice).toContain('Bearish Pass Equity Fade');
+      expect(tr.market_context_notice).not.toContain('Structural Risk Flag');
+
+      // Only the put setup survives the optionable-only view
+      expect(client.extractBearishWatchlist(bearishPassReport, true).map(s => s.ticker)).toEqual(['GME']);
+    });
+
+    it('should label growth verdict flags and keep legacy option field names working', () => {
+      const client = new JTraderClient({ apiKey: 'jtr_live_123' });
+      const growthFlag = client.extractBearishWatchlist({
+        strategy_version: 'growth_v1',
+        research_results: {
+          RISKY: { accepted: false, bearish_setup: { is_bearish_candidate: true, classification: 'STRUCTURAL_RISK' } },
+        },
+      });
+      expect(growthFlag[0].source).toBe('growth_verdict');
+
+      const legacy = client.extractBearishWatchlist(mockReportWithBearish);
+      expect(legacy.every(s => s.source === 'legacy')).toBe(true);
+      const gpro = legacy.find(s => s.ticker === 'GPRO')!;
+      expect(gpro.potential_options_setup?.bid_price).toBe(0.20);
+      expect(gpro.potential_options_setup?.mark_price).toBe(0.23);
+    });
+
+    it('should mark bearish-pass tickers in the growth picks avoid list', () => {
+      const client = new JTraderClient({ apiKey: 'jtr_live_123' });
+      const result = client.extractGrowthPicks(bearishPassReport);
+      expect(result.picks.map(p => p.ticker)).toEqual(['BE']);
+      const byTicker = Object.fromEntries(result.rejected.map(r => [r.ticker, r]));
+      expect(byTicker.GME.bearish_pick).toBe(true);
+      expect(byTicker.GME.structural_risk).toBe(true);
+      expect(byTicker.TR.bearish_pick).toBe(true);
+    });
   });
 
   describe('Growth Picks', () => {

@@ -23,11 +23,29 @@ export interface PotentialOptionSetup {
   suggested_strike?: number;
   suggested_expiration?: string;
   rationale?: string;
+  /** Quote at selection time (a reference from the live chain, not a live price). */
   bid_price?: number;
   ask_price?: number;
   mark_price?: number;
   delta?: number;
+  days_to_expiry?: number;
+  implied_volatility?: number;
+  open_interest?: number;
+  volume?: number;
+  /** (ask - bid) / mark, in percent. */
+  spread_pct?: number;
+  /** Mark x 100: the most one contract can lose. */
+  premium_per_contract?: number;
+  breakeven_price?: number;
+  /** Move in the underlying needed to reach breakeven at expiry, in percent (negative = down). */
+  breakeven_move_pct?: number;
+  underlying_price?: number;
+  quoted_at?: string;
+  instrument_id?: string;
 }
+
+/** Strategy tag of picks made by the researcher's bearish pass (downside setups after the growth run). */
+export const BEARISH_STRATEGY_VERSION = 'bearish_v1';
 
 /** Strategy tag of pre-cutover moonshot reports (also the API's default for reports without a tag). */
 export const LEGACY_STRATEGY_VERSION = 'moonshot_legacy';
@@ -61,6 +79,8 @@ export interface GrowthRejection {
   gate_flags: string[];
   /** True when the researcher flagged a structural risk (see the structural-risk watchlist). */
   structural_risk: boolean;
+  /** True when the bearish pass picked this ticker as a downside setup (see bearish_watchlist in get_report). */
+  bearish_pick: boolean;
 }
 
 export interface GrowthPicksResult {
@@ -84,7 +104,22 @@ export interface BearishWatchlistSetup {
    * structural-risk flag, whether or not the ticker has listed options).
    */
   opportunity_type: 'OPTIONABLE_PUT' | 'EQUITY_FADE';
+  /** The setup's own strategy: bearish_v1 for bearish-pass picks, otherwise the report's (growth_v1 / moonshot_legacy). */
   strategy_version: string;
+  /**
+   * Where the setup came from: "bearish_pass" (a deliberate downside pick, ranked by bearish_rank),
+   * "growth_verdict" (a growth candidate the verdict flagged as a structural risk) or "legacy" (moonshot reports).
+   */
+  source: 'bearish_pass' | 'growth_verdict' | 'legacy';
+  /** "options_put" or "equity_fade" when the report says so. */
+  play_type?: string;
+  /** 1 = the bearish pass's strongest downside setup in this report. */
+  bearish_rank?: number;
+  /** Holding window the downside thesis targets (e.g. "20-40 trading days"). */
+  horizon?: string;
+  recommended_action?: string;
+  /** The bearish-pass screen that surfaced the ticker (revenue_growth, operating_margin, runup_10d_pct, reasons, ...). */
+  screen?: Record<string, unknown>;
   bearish_thesis: string;
   primary_failure_mechanism: string;
   target_price?: number;
@@ -473,10 +508,24 @@ ${metadataInfo}`);
         continue;
       }
 
+      const itemStrategy: string = item.strategy_version || strategyVersion;
+      const isBearishPass =
+        bSetup.source === 'bearish_pass' || item.research_pass === 'bearish' || itemStrategy === BEARISH_STRATEGY_VERSION;
+      const source: BearishWatchlistSetup['source'] = isBearishPass
+        ? 'bearish_pass'
+        : itemStrategy === LEGACY_STRATEGY_VERSION
+          ? 'legacy'
+          : 'growth_verdict';
       const isStructuralRisk = bSetup.classification === 'STRUCTURAL_RISK';
       let marketContextNotice =
         'Equity Fade: No put setup was produced for this ticker. Downside intelligence is provided for portfolio risk management and avoiding long exposure.';
-      if (isReportPutSetup) {
+      if (isBearishPass && isReportPutSetup) {
+        marketContextNotice =
+          "Bearish Pass Put Setup: The researcher's bearish pass picked this ticker as a downside setup and chose a reference put from the live chain at selection (monthly expiry, about 5% out of the money, liquidity-checked). The quote is a snapshot, not a live price: re-check the chain before acting. Max loss is the premium. The thesis targets the stated horizon; invalidation_price is where it breaks. Bearish-pass picks are tracked separately from growth picks and have a short track record.";
+      } else if (isBearishPass) {
+        marketContextNotice =
+          "Bearish Pass Equity Fade: The researcher's bearish pass picked this ticker as a downside setup, but no liquid put was available. Use it to avoid or reduce long exposure, or as an equity short only if your strategy and broker support shorting. invalidation_price is where the thesis breaks.";
+      } else if (isReportPutSetup) {
         marketContextNotice =
           'Optionable Asset: The report produced a put setup for this ticker. If an options strategy is selected by your strategy engine, risk is defined by the option premium. Invalidation level represents the technical threshold where the downside thesis is invalidated.';
       } else if (isStructuralRisk) {
@@ -487,14 +536,26 @@ ${metadataInfo}`);
       const optSetup = bSetup.options_put_setup;
       let potentialOptionsSetup: PotentialOptionSetup | undefined = undefined;
       if (optSetup && (optSetup.suggested_strike || optSetup.suggested_expiration)) {
+        // The bearish pass stores bid/ask/mark; legacy reports used bid_price/ask_price/mark_price.
         potentialOptionsSetup = {
           suggested_strike: optSetup.suggested_strike,
           suggested_expiration: optSetup.suggested_expiration,
           rationale: optSetup.put_rationale || optSetup.rationale,
-          bid_price: optSetup.bid_price,
-          ask_price: optSetup.ask_price,
-          mark_price: optSetup.mark_price,
+          bid_price: optSetup.bid ?? optSetup.bid_price,
+          ask_price: optSetup.ask ?? optSetup.ask_price,
+          mark_price: optSetup.mark ?? optSetup.mark_price,
           delta: optSetup.delta,
+          days_to_expiry: optSetup.days_to_expiry,
+          implied_volatility: optSetup.implied_volatility,
+          open_interest: optSetup.open_interest,
+          volume: optSetup.volume,
+          spread_pct: optSetup.spread_pct,
+          premium_per_contract: optSetup.premium_per_contract,
+          breakeven_price: optSetup.breakeven_price,
+          breakeven_move_pct: optSetup.breakeven_move_pct,
+          underlying_price: optSetup.underlying_price,
+          quoted_at: optSetup.quoted_at,
+          instrument_id: optSetup.instrument_id,
         };
       }
 
@@ -505,7 +566,13 @@ ${metadataInfo}`);
         ticker,
         classification: bSetup.classification || 'UNCLASSIFIED',
         opportunity_type: opportunityType,
-        strategy_version: strategyVersion,
+        strategy_version: itemStrategy,
+        source,
+        play_type: bSetup.play_type,
+        bearish_rank: item.bearish_rank ?? bSetup.screen?.rank,
+        horizon: bSetup.horizon,
+        recommended_action: bSetup.recommended_action,
+        screen: bSetup.screen ?? undefined,
         bearish_thesis: bSetup.bearish_thesis || item.rejection_reason || 'No thesis provided.',
         primary_failure_mechanism: bSetup.primary_failure_mechanism || 'Unspecified',
         target_price: bSetup.target_price,
@@ -568,11 +635,14 @@ ${metadataInfo}`);
         continue;
       }
       const bSetup = item.bearish_setup || sd.bearish_setup || {};
+      const bearishPick =
+        item.strategy_version === BEARISH_STRATEGY_VERSION || item.research_pass === 'bearish' || bSetup.source === 'bearish_pass';
       rejected.push({
         ticker,
         rejection_reason: item.rejection_reason,
         gate_flags: Array.isArray(item.gate_flags) ? item.gate_flags : [],
         structural_risk: Boolean(bSetup.is_bearish_candidate),
+        bearish_pick: bearishPick,
       });
     }
 
