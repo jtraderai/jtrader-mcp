@@ -5,7 +5,7 @@ const vi = {
   clearAllMocks: () => mock.restore(),
   spyOn: spyOn
 };
-import { JTraderClient, DEFAULT_JTRADER_API_URL } from '../jtraderClient.js';
+import { JTraderClient, DEFAULT_JTRADER_API_URL, PaymentRequiredError, parseSpendLimitEnv } from '../jtraderClient.js';
 import axios from 'axios';
 
 // Mock viem and @x402/axios
@@ -22,6 +22,7 @@ vi.mock('@x402/evm/exact/client', () => ({
 
 const mockRegisterPolicy = vi.fn();
 const mockOnAfterPaymentCreation = vi.fn();
+const mockOnPaymentResponse = vi.fn();
 
 vi.mock('@x402/axios', () => {
   return {
@@ -33,7 +34,7 @@ vi.mock('@x402/axios', () => {
       register = vi.fn();
       registerPolicy = mockRegisterPolicy;
       onAfterPaymentCreation = mockOnAfterPaymentCreation;
-      onPaymentResponse = vi.fn();
+      onPaymentResponse = mockOnPaymentResponse;
     },
   };
 });
@@ -45,6 +46,7 @@ describe('JTraderClient', () => {
     vi.clearAllMocks();
     mockRegisterPolicy.mockClear();
     mockOnAfterPaymentCreation.mockClear();
+    mockOnPaymentResponse.mockClear();
   });
 
   describe('Policies', () => {
@@ -758,6 +760,167 @@ describe('JTraderClient', () => {
       expect(mockBaseAxiosGet.mock.calls[0][0]).toBe('/agents/research/reports/report-g-1?robinhood_only=true');
       expect(result.picks[0].ticker).toBe('TOPCO');
       expect((result as any).bearish_watchlist).toBeUndefined();
+    });
+
+    it('should include rules_version, growth_rank, and pool_size on extracted picks when present', () => {
+      const client = new JTraderClient({ apiKey: 'jtr_live_123' });
+      const res = client.extractGrowthPicks({
+        id: 'report-meta-1',
+        strategy_version: 'growth_v1',
+        research_results: {
+          NVDA: {
+            accepted: true,
+            confidence_score: 0.99,
+            growth_score: 0.92,
+            rules_version: 'growth_rules_2026_11',
+            growth_rank: 1,
+            pool_size: 42,
+            structured_data: { key_risks: [] },
+          },
+        },
+      });
+      expect(res.picks[0].rules_version).toBe('growth_rules_2026_11');
+      expect(res.picks[0].growth_rank).toBe(1);
+      expect(res.picks[0].pool_size).toBe(42);
+    });
+  });
+
+  describe('Modern Client Enhancements', () => {
+    it('should roll back sessionSpend if settlement fails in onPaymentResponse', async () => {
+      new JTraderClient({
+        walletPrivateKey: MOCK_PRIVATE_KEY,
+        maxSessionSpend: 10.0,
+        network: 'base-sepolia',
+      });
+
+      const policy = mockRegisterPolicy.mock.calls[0][0];
+      const afterCreationHook = mockOnAfterPaymentCreation.mock.calls[0][0];
+      const paymentResponseHook = mockOnPaymentResponse.mock.calls[0][0];
+
+      await afterCreationHook({ selectedRequirements: { amount: '8000000' } });
+
+      // Simulate settlement failure — should throw AND roll back sessionSpend to 0
+      await expect(
+        paymentResponseHook({ settleResponse: { success: false, errorReason: 'insufficient_funds' } })
+      ).rejects.toThrow(/insufficient_funds/);
+
+      // A subsequent 8 USDC purchase should now still fit under the 10 USDC session limit
+      const filtered = policy(1, [{ amount: '8000000', network: 'eip155:84532' }] as any);
+      expect(filtered).toHaveLength(1);
+    });
+
+    it('should throw PaymentRequiredError with structured price and metadata on 402', async () => {
+      const client = new JTraderClient({
+        walletPrivateKey: MOCK_PRIVATE_KEY,
+        requireApproval: true,
+        network: 'base',
+      });
+      const encodedHeader = Buffer.from(
+        JSON.stringify({ accepts: [{ amount: '2500000' }] })
+      ).toString('base64');
+
+      const mockBaseAxiosGet = vi.fn().mockImplementation((url: string) => {
+        if (url.endsWith('/metadata')) {
+          return Promise.resolve({
+            data: { id: 'rep-402', strategy_version: 'growth_v1', accepted_tickers_count: 3 },
+          });
+        }
+        return Promise.reject({
+          response: { status: 402, headers: { 'payment-required': encodedHeader } },
+        });
+      });
+      // @ts-ignore
+      client.baseAxios = { get: mockBaseAxiosGet };
+
+      try {
+        await client.getReport('rep-402');
+        throw new Error('Expected PaymentRequiredError');
+      } catch (err) {
+        expect(err).toBeInstanceOf(PaymentRequiredError);
+        const payErr = err as PaymentRequiredError;
+        expect(payErr.reportId).toBe('rep-402');
+        expect(payErr.priceUsdc).toBe(2.5);
+        expect(payErr.network).toBe('base');
+        expect(payErr.metadata?.accepted_tickers_count).toBe(3);
+      }
+    });
+
+    it('should pass cursor_id to listReports when provided', async () => {
+      const client = new JTraderClient({ apiKey: 'jtr_live_123' });
+      const mockGet = vi.fn().mockResolvedValue({ data: [{ id: 'rep-2' }] });
+      // @ts-ignore
+      client.baseAxios = { get: mockGet };
+
+      await client.listReports(10, true, 'rep-1');
+      expect(mockGet).toHaveBeenCalledWith(
+        '/agents/research/reports?limit=10&owned_only=true&cursor_id=rep-1',
+        expect.any(Object)
+      );
+    });
+
+    it('should fetch agent entitlements from /agents/entitlements', async () => {
+      const client = new JTraderClient({ apiKey: 'jtr_live_123' });
+      const mockGet = vi.fn().mockResolvedValue({ data: { owned_report_ids: ['r1', 'r2'] } });
+      // @ts-ignore
+      client.baseAxios = { get: mockGet };
+
+      const res = await client.getEntitlements();
+      expect(res).toEqual({ owned_report_ids: ['r1', 'r2'] });
+      expect(mockGet).toHaveBeenCalledWith('/agents/entitlements', expect.any(Object));
+    });
+
+    it('should lazily initialize once via ensureInitialized and retry after transient failure', async () => {
+      const client = new JTraderClient({ walletPrivateKey: MOCK_PRIVATE_KEY });
+      let attempts = 0;
+      const loginSpy = vi.spyOn(client as any, 'performSiwxLogin').mockImplementation(async () => {
+        attempts++;
+        if (attempts === 1) throw new Error('temporary network error');
+      });
+
+      await expect(client.ensureInitialized()).rejects.toThrow('temporary network error');
+      await client.ensureInitialized();
+      await client.ensureInitialized(); // cached, should not re-login
+
+      expect(loginSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('should fail closed on malformed spend limit env vars and constructor NaN', () => {
+      expect(parseSpendLimitEnv(undefined, 5.0, 'JTRADER_MAX_SPEND_LIMIT')).toBe(5.0);
+      expect(parseSpendLimitEnv('7.5', 5.0, 'JTRADER_MAX_SPEND_LIMIT')).toBe(7.5);
+      expect(parseSpendLimitEnv('-1', 5.0, 'JTRADER_MAX_SPEND_LIMIT')).toBe(-1);
+      expect(() => parseSpendLimitEnv('$5', 5.0, 'JTRADER_MAX_SPEND_LIMIT')).toThrow(/Invalid JTRADER_MAX_SPEND_LIMIT/);
+      expect(() => parseSpendLimitEnv('abc', 5.0, 'JTRADER_MAX_SPEND_LIMIT')).toThrow(/Invalid JTRADER_MAX_SPEND_LIMIT/);
+      expect(() => new JTraderClient({ apiKey: 'k', maxSpendLimit: Number.NaN })).toThrow(/Invalid maxSpendLimit/);
+    });
+
+    it('should URL-encode report_id in metadata and report paths', async () => {
+      const client = new JTraderClient({ apiKey: 'jtr_live_123' });
+      const mockGet = vi.fn().mockResolvedValue({ data: { id: 'safe' } });
+      // @ts-ignore
+      client.baseAxios = { get: mockGet };
+
+      await client.getReportMetadata('../admin?x=1');
+      await client.getReport('../admin#frag');
+
+      expect(mockGet.mock.calls[0][0]).toBe('/agents/research/reports/..%2Fadmin%3Fx%3D1/metadata');
+      expect(mockGet.mock.calls[1][0]).toBe('/agents/research/reports/..%2Fadmin%23frag');
+    });
+
+    it('should clear bindingToken even if bindAccount fails', async () => {
+      const client = new JTraderClient({ walletPrivateKey: MOCK_PRIVATE_KEY });
+      vi.spyOn(client as any, 'performSiwxLogin').mockRejectedValue(new Error('invalid token'));
+
+      await expect(client.bindAccount('bad-token')).rejects.toThrow('invalid token');
+      expect((client as any).config.bindingToken).toBeUndefined();
+    });
+
+    it('should default requireApproval to true (fail-safe) when omitted in config', async () => {
+      const client = new JTraderClient({ walletPrivateKey: MOCK_PRIVATE_KEY });
+      const mockGet = vi.fn().mockRejectedValue({ response: { status: 402, headers: {} } });
+      // @ts-ignore
+      client.baseAxios = { get: mockGet };
+
+      await expect(client.getReport('rep-locked')).rejects.toBeInstanceOf(PaymentRequiredError);
     });
   });
 });

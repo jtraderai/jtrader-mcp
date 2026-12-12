@@ -12,9 +12,11 @@ A run accepts up to five picks and may accept fewer, or none. Reports from the r
 
 ## Features
 
-- **List Reports**: Retrieve a list of all available research reports, newest first, with each report's `strategy_version` and `horizon_trading_days`.
-- **Report Metadata**: Inspect a report's strategy version, objective, sectors and catalysts before committing to a purchase.
-- **Growth Picks**: Get a compact, trading-ready view of a report. It includes the accepted picks, best first, with score percentile, growth score, selection price, catalyst and key risks. It also includes the rejected tickers with the gates they failed.
+- **List Reports**: Retrieve a list of all available research reports, newest first, with `strategy_version`, `horizon_trading_days`, `owned_only` filtering, and `cursor_id` pagination.
+- **Report Metadata & Entitlements**: Inspect a report's metadata (`get_report_metadata`) or check already-owned report IDs (`check_entitlements`) without triggering payment.
+- **Growth Picks**: Get a compact, trading-ready view of a report (`get_growth_picks`) with accepted picks ranked by `score_percentile`, selection price, catalyst, key risks, and rejected tickers with failed gates.
+- **Bearish Watchlist**: Get a compact view of downside and put setups (`get_bearish_watchlist`) without loading the full report payload.
+- **Modern MCP Protocol**: Built on `McpServer` with Zod input/output schemas, `structuredContent` alongside backwards-compatible JSON text, tool annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`), native MCP **Elicitation** for x402 purchase approval (with `confirm_purchase` fallback), read-only **Resources**, **Prompts**, MCP logging, and optional **Streamable HTTP** (`--http`) transport.
 - **Autonomous Purchasing**: Execute an x402 compliant USDC payment using the agent's configured wallet to unlock full institutional-grade research.
 
 ## Prerequisites
@@ -111,15 +113,43 @@ To use this server with Google Antigravity, add the configuration to your global
 
 ## Available Tools
 
-- `list_reports(limit?: number, owned_only?: boolean)`: Retrieve a list of reports, newest first. Use `limit: 1` to quickly get the latest report's metadata. Skip reports whose `strategy_version` is `moonshot_legacy` when opening new growth positions.
-- `get_report_metadata(report_id: string)`: Inspect a locked report's metadata (strategy version, horizon, objective, catalysts) without paying.
-- `get_growth_picks(report_id: string, robinhood_only?: boolean)`: Purchase (if needed) and return the compact growth view. It returns:
+- `list_reports(limit?: number, owned_only?: boolean, cursor_id?: string)`: Retrieve a list of reports, newest first. Use `limit: 1` to quickly get the latest report's metadata, and `cursor_id` to paginate. Skip reports whose `strategy_version` is `moonshot_legacy` when opening new growth positions.
+- `get_report_metadata(report_id: string)`: Inspect a locked report's metadata (strategy version, horizon, objective, catalysts, price) without paying.
+- `check_entitlements()`: Return `{ owned_report_ids }` for reports already owned/unlocked by this agent or bound account without triggering payments.
+- `get_growth_picks(report_id: string, robinhood_only?: boolean, confirm_purchase?: boolean)`: Purchase (if needed) and return the compact growth view. It returns:
   - `picks`: sorted by `score_percentile`, the growth-score percentile within the run's candidate pool (0 to 1; not a probability);
-  - `rejected`: each rejected ticker with its `gate_flags` and `structural_risk`;
+  - `rejected`: each rejected ticker with its `gate_flags`, `structural_risk`, and `bearish_pick`;
   - `strategy_version`, `horizon_trading_days` and `notes`.
 
-  `robinhood_only` defaults to `true`. This is the recommended tool for trading agents.
-- `get_report(report_id: string, robinhood_only?: boolean, exclude_bearish?: boolean)`: Purchase and fetch the full contents of a specific report, including every evaluated ticker and a top-level `bearish_watchlist`. If the report requires payment, the server will automatically authorize the x402 payment using the agent's wallet.
+  `robinhood_only` defaults to `true`. This is the recommended tool for long equity trading agents.
+- `get_bearish_watchlist(report_id: string, optionable_only?: boolean, confirm_purchase?: boolean)`: Purchase (if needed) and return a compact view of downside/put setups (`{ report_id, setups }`) without loading the full report payload.
+- `get_report(report_id: string, robinhood_only?: boolean, exclude_bearish?: boolean, confirm_purchase?: boolean)`: Purchase and fetch the full contents of a specific report, including every evaluated ticker and a top-level `bearish_watchlist`. If the report requires payment, the server will request approval (via MCP Elicitation if supported, or `confirm_purchase: true`) when `JTRADER_REQUIRE_APPROVAL` is enabled, or automatically authorize the x402 payment when disabled.
+
+## Resources & Prompts
+
+- **Read-only Resources** (never trigger payments):
+  - `jtrader://reports` — latest report summaries
+  - `jtrader://reports/owned` — reports already owned by this account
+  - `jtrader://reports/{report_id}/metadata` — metadata preview for a specific report
+  - `jtrader://entitlements` — owned report IDs
+- **Prompts**:
+  - `analyze_latest_growth_report` — guided workflow to inspect and summarize the latest growth picks
+  - `review_bearish_watchlist` — guided workflow to review downside/put setups
+  - `bind_wallet` — guided workflow to bind an agent wallet with a one-time token
+
+## Streamable HTTP Transport (Optional)
+
+In addition to default `stdio`, you can run the server over stateless Streamable HTTP:
+
+```bash
+bun x @jtrader.ai/mcp --http --port 3000
+# Endpoint: http://127.0.0.1:3000/mcp
+# Health:   http://127.0.0.1:3000/health
+```
+
+- DNS rebinding (`Host` / `Origin`) checks are enforced by default on `/mcp`.
+- Set `JTRADER_MCP_AUTH_TOKEN` to require `Authorization: Bearer <token>` on `/mcp` (**mandatory** if binding to a non-loopback `--host` such as `0.0.0.0`).
+- Set `JTRADER_MCP_ALLOWED_ORIGINS` (comma-separated) if browser-based clients need cross-origin access.
 
 ### About the bearish watchlist
 

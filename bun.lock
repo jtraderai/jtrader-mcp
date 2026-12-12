@@ -10,6 +10,7 @@
         "@x402/evm": "^2.16.0",
         "axios": "^1.18.0",
         "viem": "^2.52.2",
+        "zod": "^4.4.3",
       },
       "devDependencies": {
         "@types/bun": "latest",

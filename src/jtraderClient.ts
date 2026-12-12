@@ -8,6 +8,30 @@ import { ExactEvmScheme } from '@x402/evm/exact/client';
 
 export const DEFAULT_JTRADER_API_URL = 'https://api.jtrader.ai/api';
 
+/**
+ * Strictly parses a numeric USDC spend limit from an environment variable.
+ * Fails closed on non-numeric typos (e.g. "$5") instead of silently disabling limits.
+ * Explicit `0` or negative values (e.g. `-1`) intentionally disable the cap.
+ */
+export function parseSpendLimitEnv(
+  raw: string | undefined,
+  defaultValue: number,
+  envName: string
+): number {
+  if (raw === undefined || raw.trim() === '') {
+    return defaultValue;
+  }
+  const trimmed = raw.trim();
+  if (!/^-?(?:\d+\.?\d*|\.\d+)$/.test(trimmed)) {
+    throw new Error(`Invalid ${envName} value "${raw}": expected a plain number (e.g. 5.0 or -1 to disable).`);
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) {
+    throw new Error(`Invalid ${envName} value "${raw}": must be finite.`);
+  }
+  return parsed;
+}
+
 export interface JTraderClientConfig {
   baseUrl?: string;
   apiKey?: string;
@@ -56,9 +80,15 @@ export interface GrowthPick {
   ticker: string;
   sector?: string;
   industry?: string;
+  /** Researcher rules version the pick was screened under (the result's rules_version). */
+  rules_version?: string;
   /** Growth-score percentile within the run's candidate pool (0..1, 1 = best). This is the report's confidence_score. */
   score_percentile?: number;
   growth_score?: number;
+  /** 1-based position in the run's ranked pool. */
+  growth_rank?: number;
+  /** Total number of candidates in the run's ranked pool. */
+  pool_size?: number;
   growth_features?: Record<string, number | null>;
   /** Last price the researcher saw when it accepted the pick. */
   price_at_selection?: number;
@@ -136,12 +166,43 @@ export interface BearishWatchlistSetup {
   market_context_notice: string;
 }
 
+export interface PurchaseDetails {
+  amountPaid: number;
+  sessionSpend: number;
+}
+
+export class PaymentRequiredError extends Error {
+  readonly reportId: string;
+  readonly priceUsdc: number | null;
+  readonly metadata: any | null;
+  readonly network: string;
+
+  constructor(params: {
+    reportId: string;
+    priceUsdc: number | null;
+    metadata: any | null;
+    network: string;
+    message: string;
+  }) {
+    super(params.message);
+    this.name = 'PaymentRequiredError';
+    this.reportId = params.reportId;
+    this.priceUsdc = params.priceUsdc;
+    this.metadata = params.metadata;
+    this.network = params.network;
+  }
+}
+
 export class JTraderClient {
   private baseAxios: AxiosInstance;
   private paymentAxios?: AxiosInstance;
   private jwtToken?: string;
   private sessionSpend: bigint = 0n;
+  private pendingPaymentAmount: bigint | null = null;
   private lastPaymentAmount: number | null = null;
+  private initialized: boolean = false;
+  private initPromise: Promise<void> | null = null;
+  private paymentQueue: Promise<unknown> = Promise.resolve();
 
   constructor(private config: JTraderClientConfig) {
     this.baseAxios = axios.create({
@@ -150,6 +211,13 @@ export class JTraderClient {
         'Content-Type': 'application/json',
       },
     });
+
+    if (config.maxSpendLimit !== undefined && !Number.isFinite(config.maxSpendLimit)) {
+      throw new Error(`Invalid maxSpendLimit: expected a finite number, got ${config.maxSpendLimit}`);
+    }
+    if (config.maxSessionSpend !== undefined && !Number.isFinite(config.maxSessionSpend)) {
+      throw new Error(`Invalid maxSessionSpend: expected a finite number, got ${config.maxSessionSpend}`);
+    }
 
     if (config.walletPrivateKey) {
       const account = privateKeyToAccount(config.walletPrivateKey);
@@ -187,20 +255,25 @@ export class JTraderClient {
 
       paymentClient.onAfterPaymentCreation(async (ctx) => {
         const amount = BigInt(ctx.selectedRequirements.amount);
+        this.pendingPaymentAmount = amount;
         this.sessionSpend += amount;
         this.lastPaymentAmount = Number(amount) / 1_000_000;
       });
       paymentClient.onPaymentResponse(async (ctx) => {
         if (ctx.error) {
+          this.rollbackPendingPayment();
           throw ctx.error;
         }
         if (ctx.settleResponse && !ctx.settleResponse.success) {
+          this.rollbackPendingPayment();
           const reason = ctx.settleResponse.errorReason || ctx.settleResponse.errorMessage || 'Settlement failed';
           throw new Error(`[x402] Payment rejected by server: ${reason}`);
         }
         if (ctx.paymentRequired && (ctx.paymentRequired as any).errorReason) {
+          this.rollbackPendingPayment();
           throw new Error(`[x402] Payment rejected by server: ${(ctx.paymentRequired as any).errorReason}`);
         }
+        this.pendingPaymentAmount = null;
       });
 
       this.paymentAxios = wrapAxiosWithPayment(axios.create({
@@ -212,6 +285,37 @@ export class JTraderClient {
     }
 
     this.setupInterceptors();
+  }
+
+  private rollbackPendingPayment() {
+    if (this.pendingPaymentAmount !== null) {
+      this.sessionSpend = this.sessionSpend >= this.pendingPaymentAmount
+        ? this.sessionSpend - this.pendingPaymentAmount
+        : 0n;
+      this.pendingPaymentAmount = null;
+      this.lastPaymentAmount = null;
+    }
+  }
+
+  private runSerializedPayment<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.paymentQueue.then(fn, fn);
+    this.paymentQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  requiresApproval(): boolean {
+    return this.config.requireApproval !== false;
+  }
+
+  hasWallet(): boolean {
+    return Boolean(this.config.walletPrivateKey);
+  }
+
+  getNetwork(): string {
+    return this.config.network || 'base';
   }
 
   private setupInterceptors() {
@@ -262,16 +366,34 @@ export class JTraderClient {
   async initialize() {
     if (this.config.apiKey) {
       // Path A: Use Persistent API Key directly
+      this.initialized = true;
       return;
     }
 
     if (this.config.walletPrivateKey) {
       // Path B: Autonomous Agent SIWX Login
       await this.performSiwxLogin();
+      this.initialized = true;
       return;
     }
 
     throw new Error('JTraderClient requires either JTRADER_API_KEY or JTRADER_WALLET_PRIVATE_KEY');
+  }
+
+  /**
+   * Lazy, idempotent initialization safe to invoke concurrently before API calls.
+   * Clears failed attempts so subsequent calls can retry after transient errors.
+   */
+  async ensureInitialized(): Promise<void> {
+    if (this.initialized) return;
+    if (this.initPromise) {
+      return this.initPromise;
+    }
+    this.initPromise = this.initialize().catch((err) => {
+      this.initPromise = null;
+      throw err;
+    });
+    return this.initPromise;
   }
 
   private getAuthHeader(): string {
@@ -329,13 +451,28 @@ export class JTraderClient {
       throw new Error('JTRADER_WALLET_PRIVATE_KEY is required to bind an autonomous agent account.');
     }
     this.config.bindingToken = token;
-    await this.performSiwxLogin();
+    try {
+      await this.performSiwxLogin();
+      this.initialized = true;
+    } finally {
+      delete this.config.bindingToken;
+    }
   }
 
   // --- API Endpoints ---
 
+  async getEntitlements(): Promise<{ owned_report_ids: string[] }> {
+    const res = await this.baseAxios.get('/agents/entitlements', {
+      headers: {
+        Authorization: this.getAuthHeader(),
+      },
+    });
+    return res.data;
+  }
+
   async getReportMetadata(reportId: string) {
-    const res = await this.baseAxios.get(`/agents/research/reports/${reportId}/metadata`, {
+    const encodedId = encodeURIComponent(reportId);
+    const res = await this.baseAxios.get(`/agents/research/reports/${encodedId}/metadata`, {
       headers: {
         Authorization: this.getAuthHeader(),
       },
@@ -344,101 +481,127 @@ export class JTraderClient {
   }
 
   async getReport(reportId: string, confirmPurchase?: boolean, robinhoodOnly?: boolean, excludeBearish?: boolean) {
-    const usePaymentAxios = (confirmPurchase || !this.config.requireApproval) && this.paymentAxios;
-    const client = usePaymentAxios ? this.paymentAxios! : this.baseAxios;
+    const usePaymentAxios = Boolean((confirmPurchase || !this.requiresApproval()) && this.paymentAxios);
+    const encodedId = encodeURIComponent(reportId);
+    const execute = async () => {
+      const client = usePaymentAxios ? this.paymentAxios! : this.baseAxios;
 
-    // Reset last payment amount before the call
-    this.lastPaymentAmount = null;
-
-    const params = new URLSearchParams();
-    if (robinhoodOnly) params.append('robinhood_only', 'true');
-    const queryString = params.toString();
-    const reportUrl = queryString
-      ? `/agents/research/reports/${reportId}?${queryString}`
-      : `/agents/research/reports/${reportId}`;
-
-    try {
-      const res = await client.get(reportUrl, {
-        headers: {
-          Authorization: this.getAuthHeader(),
-        },
-      });
-      if (res.status === 402 && usePaymentAxios) {
-        // Fallback catch: the @x402/axios interceptor resolved the promise because
-        // it expects us to handle the final 402 response. If we reach here, 
-        // payment failed (likely verify phase) and the hook didn't throw.
-        throw new Error(`[x402] Payment rejected by server (Insufficient funds or invalid signature).\nResponse Data: ${JSON.stringify(res.data)}`);
+      // Only reset payment tracking inside the serialized payment path so unpaid calls never clobber an in-flight payment
+      if (usePaymentAxios) {
+        this.lastPaymentAmount = null;
+        this.pendingPaymentAmount = null;
       }
 
-      if (res.data && typeof res.data === 'object') {
-        if (!excludeBearish) {
-          res.data.bearish_watchlist = this.extractBearishWatchlist(res.data);
-        }
-      }
-      
-      const result: { report: any; purchaseDetails?: { amountPaid: number; sessionSpend: number } } = {
-        report: res.data,
-      };
+      const params = new URLSearchParams();
+      if (robinhoodOnly) params.append('robinhood_only', 'true');
+      const queryString = params.toString();
+      const reportUrl = queryString
+        ? `/agents/research/reports/${encodedId}?${queryString}`
+        : `/agents/research/reports/${encodedId}`;
 
-      if (this.lastPaymentAmount !== null) {
-        result.purchaseDetails = {
-          amountPaid: this.lastPaymentAmount,
-          sessionSpend: Number(this.sessionSpend) / 1_000_000,
-        };
-        this.lastPaymentAmount = null; // reset
-      }
-
-      return result;
-    } catch (err: any) {
-      if (err.response && err.response.status === 402 && !usePaymentAxios) {
-        if (!this.paymentAxios) {
-          throw new Error('JTRADER_WALLET_PRIVATE_KEY is required to authorize x402 payments.');
+      try {
+        const res = await client.get(reportUrl, {
+          headers: {
+            Authorization: this.getAuthHeader(),
+          },
+        });
+        if (res.status === 402 && usePaymentAxios) {
+          this.rollbackPendingPayment();
+          // Fallback catch: the @x402/axios interceptor resolved the promise because
+          // it expects us to handle the final 402 response. If we reach here, 
+          // payment failed (likely verify phase) and the hook didn't throw.
+          throw new Error(`[x402] Payment rejected by server (Insufficient funds or invalid signature).\nResponse Data: ${JSON.stringify(res.data)}`);
         }
 
-        let priceMessage = "";
-        const paymentRequiredHeader = err.response.headers?.['payment-required'] || err.response.headers?.['Payment-Required'];
-        if (paymentRequiredHeader) {
-          try {
-            const raw = Buffer.from(paymentRequiredHeader, 'base64').toString('utf-8');
-            const requirements = JSON.parse(raw);
-            const accepts = requirements.accepts || [];
-            if (accepts.length > 0) {
-              const amount = BigInt(accepts[0].amount);
-              const amountUsdc = Number(amount) / 1_000_000;
-              priceMessage = `\nPrice: ${amountUsdc.toFixed(2)} USDC`;
-            }
-          } catch (parseErr) {
-            // Ignore parsing error and fallback
+        if (usePaymentAxios) {
+          this.pendingPaymentAmount = null;
+        }
+
+        if (res.data && typeof res.data === 'object') {
+          if (!excludeBearish) {
+            res.data.bearish_watchlist = this.extractBearishWatchlist(res.data);
           }
         }
-
-        let metadataInfo = "";
-        try {
-          const metaRes = await this.baseAxios.get(`/agents/research/reports/${reportId}/metadata`, {
-            headers: { Authorization: this.getAuthHeader() }
-          });
-          metadataInfo = `\n\nREPORT METADATA:\n${JSON.stringify(metaRes.data, null, 2)}`;
-        } catch (metaErr) {
-          metadataInfo = "\n(Could not fetch metadata automatically)";
-        }
         
-        throw new Error(`[ACTION REQUIRED] Report is locked and requires an x402 USDC payment.${priceMessage}
+        const result: { report: any; purchaseDetails?: PurchaseDetails } = {
+          report: res.data,
+        };
+
+        if (usePaymentAxios && this.lastPaymentAmount !== null) {
+          result.purchaseDetails = {
+            amountPaid: this.lastPaymentAmount,
+            sessionSpend: Number(this.sessionSpend) / 1_000_000,
+          };
+          this.lastPaymentAmount = null; // reset
+        }
+
+        return result;
+      } catch (err: any) {
+        if (usePaymentAxios) {
+          this.rollbackPendingPayment();
+        }
+        if (err.response && err.response.status === 402 && !usePaymentAxios) {
+          if (!this.paymentAxios) {
+            throw new Error('JTRADER_WALLET_PRIVATE_KEY is required to authorize x402 payments.');
+          }
+
+          let priceUsdc: number | null = null;
+          let priceMessage = "";
+          const paymentRequiredHeader = err.response.headers?.['payment-required'] || err.response.headers?.['Payment-Required'];
+          if (paymentRequiredHeader) {
+            try {
+              const raw = Buffer.from(paymentRequiredHeader, 'base64').toString('utf-8');
+              const requirements = JSON.parse(raw);
+              const accepts = requirements.accepts || [];
+              if (accepts.length > 0) {
+                const amount = BigInt(accepts[0].amount);
+                priceUsdc = Number(amount) / 1_000_000;
+                priceMessage = `\nPrice: ${priceUsdc.toFixed(2)} USDC`;
+              }
+            } catch (parseErr) {
+              // Ignore parsing error and fallback
+            }
+          }
+
+          let metadata: any | null = null;
+          let metadataInfo = "";
+          try {
+            const metaRes = await this.baseAxios.get(`/agents/research/reports/${encodedId}/metadata`, {
+              headers: { Authorization: this.getAuthHeader() }
+            });
+            metadata = metaRes.data;
+            metadataInfo = `\n\nREPORT METADATA:\n${JSON.stringify(metaRes.data, null, 2)}`;
+          } catch (metaErr) {
+            metadataInfo = "\n(Could not fetch metadata automatically)";
+          }
+          
+          throw new PaymentRequiredError({
+            reportId,
+            priceUsdc,
+            metadata,
+            network: this.getNetwork(),
+            message: `[ACTION REQUIRED] Report is locked and requires an x402 USDC payment.${priceMessage}
 
 CRITICAL LLM INSTRUCTION: 
 1. DO NOT automatically retry this tool call.
 2. You MUST end your turn immediately and wait for human input.
 3. Present the price and metadata below to the user and explicitly ask if they approve the purchase.
 4. Only AFTER the user replies with their approval, you may call this tool again with confirm_purchase: true.
-${metadataInfo}`);
+${metadataInfo}`,
+          });
+        }
+        throw err;
       }
-      throw err;
-    }
+    };
+
+    return usePaymentAxios ? this.runSerializedPayment(execute) : execute();
   }
 
-  async listReports(limit?: number, ownedOnly?: boolean) {
+  async listReports(limit?: number, ownedOnly?: boolean, cursorId?: string) {
     const params = new URLSearchParams();
     if (limit) params.append('limit', limit.toString());
     if (ownedOnly) params.append('owned_only', 'true');
+    if (cursorId) params.append('cursor_id', cursorId);
     const queryString = params.toString();
     
     const url = queryString ? `/agents/research/reports?${queryString}` : `/agents/research/reports`;
@@ -619,8 +782,11 @@ ${metadataInfo}`);
           ticker,
           sector: item.sector,
           industry: item.industry,
+          rules_version: typeof item.rules_version === 'string' ? item.rules_version : undefined,
           score_percentile: item.confidence_score,
           growth_score: item.growth_score,
+          growth_rank: typeof item.growth_rank === 'number' ? item.growth_rank : undefined,
+          pool_size: typeof item.pool_size === 'number' ? item.pool_size : undefined,
           growth_features: item.growth_features,
           price_at_selection: item.current_price ?? item.programmatic_price_data?.currentPrice ?? sd.price,
           market_cap: item.market_cap ?? sd.market_cap,
@@ -678,7 +844,10 @@ ${metadataInfo}`);
 
   async getGrowthPicks(reportId: string, confirmPurchase?: boolean, robinhoodOnly?: boolean) {
     const reportRes = await this.getReport(reportId, confirmPurchase, robinhoodOnly, true);
-    const result = this.extractGrowthPicks({ id: reportId, ...reportRes.report });
+    const result = this.extractGrowthPicks({
+      ...reportRes.report,
+      id: reportRes.report?.id || reportId,
+    });
     return {
       result,
       purchaseDetails: reportRes.purchaseDetails,

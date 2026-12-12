@@ -10,9 +10,9 @@
     "dist"
   ],
   "scripts": {
-    "build": "bun build ./src/index.ts --outdir ./dist --target=node --packages=external",
+    "build": "bun -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true })\" && bun build ./src/index.ts --outdir ./dist --target=node --packages=external",
     "typecheck": "tsc --noEmit",
-    "test": "bun test",
+    "test": "bun test src",
     "release:patch": "npm version patch && git push --follow-tags origin main",
     "release:minor": "npm version minor && git push --follow-tags origin main",
     "release:major": "npm version major && git push --follow-tags origin main"
@@ -34,12 +34,16 @@
     "provenance": true
   },
   "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@x402/axios": "^2.16.0",
     "@x402/evm": "^2.16.0",
     "axios": "^1.18.0",
-    "viem": "^2.52.2"
+    "viem": "^2.52.2",
+    "zod": "^4.4.3"
   },
   "devDependencies": {
     "@types/bun": "latest",
